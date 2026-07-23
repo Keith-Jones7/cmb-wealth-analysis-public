@@ -1,0 +1,382 @@
+<!doctype html>
+<html
+  lang="zh-CN"
+  data-ready="false"
+  data-pui-design="apple-native-1"
+  data-pui-design-version="0.3.2"
+>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="data:," />
+    <title>招行理财分析</title>
+    <link rel="stylesheet" href="/assets/tokens.css" />
+    <link rel="stylesheet" href="/assets/primitives.css" />
+    <link rel="stylesheet" href="/assets/cmb.css" />
+    <script src="/assets/pui.js" defer></script>
+    <script src="/assets/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell" data-pui-layout="data">
+      <header
+        class="control-glass-bar"
+        data-pui-material="control-glass"
+        data-pui-persistent="true"
+        data-pui-critical
+      >
+        <div class="control-glass-brand">
+          <span class="brand-mark" aria-hidden="true">招</span>
+          <span class="brand-copy">
+            <span class="brand-title">招行理财</span>
+            <span class="brand-context">研究分析 · 不执行购买</span>
+          </span>
+        </div>
+
+        <div class="segmented-control cmb-navigation" data-pui-segmented aria-label="主要视图">
+          <span class="segmented-indicator" aria-hidden="true"></span>
+          <button
+            class="segment-button"
+            type="button"
+            aria-pressed="true"
+            data-view="optimizer"
+            data-pui-panel-target="optimizer-panel"
+          >
+            组合
+          </button>
+          <button
+            class="segment-button"
+            type="button"
+            aria-pressed="false"
+            data-view="products"
+            data-pui-panel-target="products-panel"
+          >
+            产品
+          </button>
+        </div>
+
+        <div class="control-actions">
+          <button
+            class="icon-button"
+            id="theme-menu-trigger"
+            type="button"
+            aria-label="打开外观菜单"
+            aria-controls="theme-menu"
+            aria-expanded="false"
+            data-pui-menu-trigger
+            data-pui-theme-trigger
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="7.5"></circle>
+              <path d="M12 4.5v15"></path>
+              <path d="M12 4.5a7.5 7.5 0 0 1 0 15"></path>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="cmb-main" data-pui-critical>
+        <section
+          class="notice"
+          id="loading-state"
+          role="status"
+          aria-live="polite"
+          data-pui-material="content-grouped"
+        >
+          <p>正在读取真实产品数据…</p>
+        </section>
+
+        <section
+          class="notice error hidden"
+          id="error-state"
+          role="alert"
+          data-pui-material="content-grouped"
+        >
+          <p id="error-detail">无法读取产品数据。</p>
+          <button class="secondary-button" id="retry-button" type="button">重试</button>
+        </section>
+
+        <div class="hidden" id="app-content">
+          <section class="panel" id="optimizer-panel" aria-hidden="false">
+            <header class="page-header">
+              <div class="page-title-wrap">
+                <p class="eyebrow">投资研究</p>
+                <h1 class="page-title">组合优化</h1>
+                <p class="page-subtitle">按资金可用时间、风险与产品额度生成研究候选，不执行购买。</p>
+              </div>
+            </header>
+
+            <section
+              class="summary-hero status-hero"
+              aria-labelledby="pool-heading"
+              data-pui-material="content-grouped"
+            >
+              <div class="hero-main">
+                <p class="eyebrow">当前产品池</p>
+                <h2 class="sr-only" id="pool-heading">产品数据摘要</h2>
+                <p class="hero-status numeric">
+                  <span id="hero-products">—</span>
+                  <span class="hero-unit">款产品</span>
+                </p>
+                <p class="hero-detail" id="latest-run-copy">正在读取最近抓取状态…</p>
+              </div>
+              <div class="metric-stack">
+                <div class="metric-row">
+                  <span class="metric-label">公开可买估计</span>
+                  <strong class="metric-value numeric" id="buyable-products">—</strong>
+                </div>
+                <div class="metric-row">
+                  <span class="metric-label">净值观测</span>
+                  <strong class="metric-value numeric" id="nav-points">—</strong>
+                </div>
+                <div class="metric-row">
+                  <span class="metric-label">抓取状态</span>
+                  <strong class="metric-value status-value">
+                    <span class="status-dot" id="fetch-status-dot" aria-hidden="true"></span>
+                    <span id="fetch-status">—</span>
+                  </strong>
+                </div>
+              </div>
+            </section>
+
+            <div class="optimizer-workspace">
+              <section class="form-section" data-pui-material="content-grouped">
+                <div class="form-section-heading">
+                  <div>
+                    <h2>组合约束</h2>
+                    <p>先填写核心条件，较少使用的筛选项收在高级设置中。</p>
+                  </div>
+                </div>
+                <form id="optimize-form">
+                  <div class="form-grid essentials-grid">
+                    <div class="field amount-field">
+                      <label for="total-amount">总金额</label>
+                      <input
+                        id="total-amount"
+                        name="total_amount"
+                        type="number"
+                        inputmode="decimal"
+                        min="1000"
+                        step="1000"
+                        value="500000"
+                        required
+                      />
+                    </div>
+                    <div class="field compact">
+                      <label for="max-products">最多产品</label>
+                      <input
+                        id="max-products"
+                        name="max_products"
+                        type="number"
+                        inputmode="numeric"
+                        min="1"
+                        max="30"
+                        value="6"
+                        required
+                      />
+                    </div>
+                    <div class="field compact">
+                      <label for="max-risk">风险上限</label>
+                      <select id="max-risk" name="max_risk">
+                        <option>R1</option>
+                        <option selected>R2</option>
+                        <option>R3</option>
+                      </select>
+                    </div>
+                    <div class="field wide">
+                      <span class="field-label">第 N 天可用资金</span>
+                      <div class="liquidity-list" id="liquidity-constraints"></div>
+                      <div class="constraint-actions">
+                        <button class="secondary-button" type="button" id="add-liquidity-constraint">
+                          添加约束
+                        </button>
+                        <button class="secondary-button" type="button" data-add-liquidity-days="60">
+                          60 天
+                        </button>
+                        <button class="secondary-button" type="button" data-add-liquidity-days="150">
+                          150 天
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <details class="advanced-settings">
+                    <summary>高级设置</summary>
+                    <div class="form-grid">
+                      <div class="field compact">
+                        <label for="max-product-pct">单产品上限 %</label>
+                        <input
+                          id="max-product-pct"
+                          name="max_product_pct"
+                          type="number"
+                          min="1"
+                          max="100"
+                          step="1"
+                          value="30"
+                        />
+                      </div>
+                      <div class="field compact">
+                        <label for="min-allocation">最小投入</label>
+                        <input
+                          id="min-allocation"
+                          name="min_allocation"
+                          type="number"
+                          min="0"
+                          step="100"
+                          value="1000"
+                        />
+                      </div>
+                      <div class="field compact">
+                        <label for="max-drawdown">最大回撤 %</label>
+                        <input id="max-drawdown" name="max_drawdown_pct" type="number" min="0" step="0.1" />
+                      </div>
+                      <div class="field compact">
+                        <label for="max-volatility">年化波动 %</label>
+                        <input id="max-volatility" name="max_volatility_pct" type="number" min="0" step="0.1" />
+                      </div>
+                      <div class="field wide">
+                        <label for="excluded-codes">排除产品代码</label>
+                        <input
+                          id="excluded-codes"
+                          name="excluded_product_codes"
+                          placeholder="如 120028A；多个代码用逗号或空格分隔"
+                        />
+                      </div>
+                      <div class="field wide">
+                        <label for="quota-overrides">手动额度覆盖</label>
+                        <input
+                          id="quota-overrides"
+                          name="quota_overrides"
+                          placeholder="仅在 App 确认后填写，如 665303A=50000000"
+                        />
+                      </div>
+                      <div class="field wide">
+                        <label class="checkbox-field">
+                          <input type="checkbox" name="use_pareto_frontier" checked />
+                          <span>只使用 Pareto 前沿候选</span>
+                        </label>
+                      </div>
+                      <fieldset class="field wide bucket-fieldset">
+                        <legend>允许周期</legend>
+                        <div class="check-grid" id="bucket-checks"></div>
+                      </fieldset>
+                    </div>
+                  </details>
+
+                  <div class="form-actions">
+                    <span
+                      class="submit-status"
+                      role="status"
+                      aria-live="polite"
+                      id="optimizer-status"
+                    ></span>
+                    <button
+                      class="primary-button"
+                      id="optimize-button"
+                      type="submit"
+                      data-loading-label="求解中…"
+                    >
+                      求解组合
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              <section class="result-region" id="optimizer-result" aria-live="polite">
+                <div class="empty-state result-empty" data-pui-material="content-grouped">
+                  <h2>等待求解</h2>
+                  <p>提交约束后，这里会显示真实候选、约束检查和分配结果。</p>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <section class="panel" id="products-panel" aria-hidden="true">
+            <header class="page-header">
+              <div class="page-title-wrap">
+                <p class="eyebrow">产品研究</p>
+                <h1 class="page-title">全量产品</h1>
+                <p class="page-subtitle">筛选本机评分结果；长交易规则按需展开，列表分段显示。</p>
+              </div>
+            </header>
+
+            <section class="filters-section" data-pui-material="content-grouped" aria-label="产品筛选">
+              <div class="filters-grid">
+                <div class="field search-field">
+                  <label for="product-search">搜索</label>
+                  <input id="product-search" type="search" placeholder="代码、名称或发行方" />
+                </div>
+                <div class="field">
+                  <label for="bucket-filter">周期</label>
+                  <select id="bucket-filter"><option value="">全部周期</option></select>
+                </div>
+                <div class="field">
+                  <label for="risk-filter">风险</label>
+                  <select id="risk-filter">
+                    <option value="">全部风险</option>
+                    <option>R1</option>
+                    <option>R2</option>
+                    <option>R3</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="sort-field">排序</label>
+                  <select id="sort-field"></select>
+                </div>
+                <div class="field direction-field">
+                  <label for="sort-direction">方向</label>
+                  <select id="sort-direction">
+                    <option value="desc">降序</option>
+                    <option value="asc">升序</option>
+                  </select>
+                </div>
+                <div class="filter-action">
+                  <button class="secondary-button" id="reload-products" type="button">刷新</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="products-section" aria-labelledby="products-heading">
+              <div class="section-heading-row">
+                <h2 class="section-heading" id="products-heading">筛选结果</h2>
+                <span class="section-note numeric" id="product-count">—</span>
+              </div>
+              <div class="grouped-section" data-pui-material="content-grouped">
+                <div class="list" id="product-rows">
+                  <div class="list-row">
+                    <div class="row-main"><p class="row-subtitle">切换到产品视图后加载。</p></div>
+                  </div>
+                </div>
+              </div>
+              <div class="load-more-wrap hidden" id="load-more-wrap">
+                <button class="secondary-button" id="load-more-products" type="button">显示更多</button>
+              </div>
+            </section>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <div
+      class="action-popover"
+      id="theme-menu"
+      role="menu"
+      aria-label="外观"
+      data-pui-menu
+      data-pui-material="transient-glass"
+      hidden
+    >
+      <p class="menu-label">外观</p>
+      <button class="menu-item" type="button" role="menuitemradio" data-pui-theme="system">
+        跟随系统
+      </button>
+      <button class="menu-item" type="button" role="menuitemradio" data-pui-theme="dark">
+        深色
+      </button>
+      <button class="menu-item" type="button" role="menuitemradio" data-pui-theme="light">
+        浅色
+      </button>
+    </div>
+  </body>
+</html>

@@ -7,7 +7,7 @@
 - 默认使用中文，结论清晰、克制、可复核。
 - 项目路径通过 `CMB_WEALTH_PROJECT` 或脚本所在目录推断。
 - SQLite 数据库默认在 `data/cmb_wealth.sqlite3`。
-- Web UI 默认是 `http://127.0.0.1:8791/`。
+- Web UI 默认是 `http://127.0.0.1:8792/`。
 
 ## 工作边界
 

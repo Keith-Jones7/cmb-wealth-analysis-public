@@ -8,9 +8,18 @@ dependencies = [
     "ortools>=9.15",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
+
 [project.scripts]
 cmb-wealth = "cmb_wealth.cli:main"
 cmb-wealth-webui = "cmb_wealth.webui:main"
+
+[tool.setuptools.package-data]
+cmb_wealth = ["webui_static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

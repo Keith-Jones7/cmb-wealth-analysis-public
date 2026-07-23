@@ -4,7 +4,7 @@ set -euo pipefail
 MODE="${1:-local}"
 PROJECT="${CMB_WEALTH_PROJECT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 PYTHON="$("$PROJECT/scripts/python_path.sh")"
-PORT="${CMB_WEALTH_WEB_PORT:-8791}"
+PORT="${CMB_WEALTH_WEB_PORT:-8792}"
 
 case "$MODE" in
   local)

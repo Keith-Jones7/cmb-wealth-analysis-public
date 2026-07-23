@@ -1,0 +1,92 @@
+version: 2
+kind: agent_ops_manifest
+
+project:
+  id: cmb-wealth-analysis-public
+  name: CMB Wealth Analysis Public
+  name_zh: 招行理财分析公开版
+  short_name_zh: 招行理财公开版
+  category_path: [业务应用, 投资理财]
+  migration:
+    runtime:
+      node: mac-mini
+      service_manager: launchd
+      dependencies: [user-login, python-3.11, tailscale]
+    data:
+      paths:
+        - ${PROJECT_ROOT}/data/cmb_wealth.sqlite3
+        - ${PROJECT_ROOT}/data/raw
+        - ${PROJECT_ROOT}/reports
+      portability: portable
+    backup:
+      strategy: none
+    restore:
+      docs: ${PROJECT_ROOT}/README.md
+    secrets:
+      names: []
+
+defaults:
+  tags: [cmb-wealth, public-repository]
+
+services:
+  - id: webui-local
+    name: CMB Wealth Public WebUI - local
+    name_zh: 招行理财公开版
+    short_name_zh: 招行公开版
+    kind: webui
+    tier: app
+    owner: launchd
+    launchd_label: ai.cmb-wealth-public.webui.local
+    command_hint: ${PROJECT_ROOT}/scripts/cmb-wealth-webui.sh local
+    endpoints:
+      - name: webui
+        protocol: http
+        host: 127.0.0.1
+        port: 8792
+        exposure: local-only
+        health_path: /healthz
+    access:
+      audience: [local-user]
+      auth:
+        mode: network-boundary
+        provider: loopback
+      read: [local-user]
+      write: [local-user]
+    logs:
+      stdout: ${HOME}/Library/Logs/cmb-wealth-public/webui-local.out.log
+      stderr: ${HOME}/Library/Logs/cmb-wealth-public/webui-local.err.log
+    display:
+      group_id: cmb-wealth-public-webui
+      instance_label_zh: 本机
+      sort_key: 234
+
+  - id: webui-tailscale
+    name: CMB Wealth Public WebUI - Tailscale
+    name_zh: 招行理财公开版
+    short_name_zh: 招行公开版
+    kind: webui
+    tier: app
+    owner: launchd
+    launchd_label: ai.cmb-wealth-public.webui.tailscale
+    command_hint: ${PROJECT_ROOT}/scripts/cmb-wealth-webui.sh tailscale
+    endpoints:
+      - name: webui
+        protocol: http
+        host: 100.92.0.115
+        port: 8792
+        exposure: tailscale
+        health_path: /healthz
+    access:
+      audience: [tailnet]
+      auth:
+        mode: network-boundary
+        provider: Tailscale trusted personal tailnet
+      read: [tailnet]
+      write: [tailnet]
+    logs:
+      stdout: ${HOME}/Library/Logs/cmb-wealth-public/webui-tailscale.out.log
+      stderr: ${HOME}/Library/Logs/cmb-wealth-public/webui-tailscale.err.log
+    display:
+      group_id: cmb-wealth-public-webui
+      instance_label_zh: Tailscale
+      sort_key: 235

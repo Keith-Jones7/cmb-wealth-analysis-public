@@ -4,7 +4,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>ai.cmb-wealth.webui.local</string>
+  <string>ai.cmb-wealth-public.webui.local</string>
   <key>ProgramArguments</key>
   <array>
     <string>__PROJECT_DIR__/scripts/cmb-wealth-webui.sh</string>

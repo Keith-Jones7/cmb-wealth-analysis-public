@@ -9,9 +9,6 @@ from .pareto import analyze_pareto
 from .scoring import ScoredProduct, score_products
 
 
-LIQUIDITY_THRESHOLDS = (1, 7, 30, 90)
-
-
 @dataclass
 class OptimizeRequest:
     total_amount: float
@@ -19,6 +16,7 @@ class OptimizeRequest:
     liquidity_7d: float = 0.0
     liquidity_30d: float = 0.0
     liquidity_90d: float = 0.0
+    liquidity_constraints: tuple[tuple[int, float], ...] = ()
     max_products: int = 6
     max_product_pct: float = 0.35
     min_allocation: float = 1000.0
@@ -27,16 +25,26 @@ class OptimizeRequest:
     max_drawdown_pct: float | None = None
     max_volatility_pct: float | None = None
     allowed_buckets: tuple[str, ...] = ()
+    excluded_product_codes: tuple[str, ...] = ()
+    quota_overrides: dict[str, float] = field(default_factory=dict)
     objective: str = "return"
 
     @property
     def liquidity_requirements(self) -> dict[int, float]:
-        return {
-            1: max(0.0, self.liquidity_1d),
-            7: max(0.0, self.liquidity_7d),
-            30: max(0.0, self.liquidity_30d),
-            90: max(0.0, self.liquidity_90d),
-        }
+        requirements: dict[int, float] = {}
+        legacy_constraints = (
+            (1, self.liquidity_1d),
+            (7, self.liquidity_7d),
+            (30, self.liquidity_30d),
+            (90, self.liquidity_90d),
+        )
+        for raw_days, raw_required in legacy_constraints + tuple(self.liquidity_constraints):
+            days = int(raw_days)
+            required = max(0.0, float(raw_required))
+            if days <= 0 or required <= 0:
+                continue
+            requirements[days] = max(requirements.get(days, 0.0), required)
+        return dict(sorted(requirements.items()))
 
     def validate(self) -> None:
         if self.total_amount <= 0:
@@ -47,7 +55,17 @@ class OptimizeRequest:
             raise ValueError("单产品上限比例必须在 0-1 之间")
         if self.min_allocation < 0:
             raise ValueError("单产品最小投入不能为负数")
-        if max(self.liquidity_requirements.values()) > self.total_amount:
+        for raw_days, raw_required in self.liquidity_constraints:
+            try:
+                days = int(raw_days)
+                required = float(raw_required)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("可用资金约束必须使用数字天数和金额") from exc
+            if days <= 0:
+                raise ValueError("可用资金约束的天数必须大于 0")
+            if required < 0:
+                raise ValueError("可用资金约束的金额不能为负数")
+        if max(self.liquidity_requirements.values(), default=0.0) > self.total_amount:
             raise ValueError("任一现金流需求不能超过总金额")
 
 
@@ -126,6 +144,7 @@ class OptimizeResult:
                     "name": f"{days}天内可用资金",
                     "required": round(required, 2),
                     "available": round(available, 2),
+                    "unit": "money",
                     "ok": available + 1e-6 >= required,
                 }
             )
@@ -134,6 +153,7 @@ class OptimizeResult:
                 "name": "最多产品数量",
                 "required": self.request.max_products,
                 "available": len(self.allocations),
+                "unit": "count",
                 "ok": len(self.allocations) <= self.request.max_products,
             }
         )
@@ -184,10 +204,11 @@ class OptimizeResult:
 
 def optimize_portfolio(conn: sqlite3.Connection, request: OptimizeRequest) -> OptimizeResult:
     request.validate()
-    candidates = load_candidates(conn, request)
     warnings: list[str] = []
+    candidates = load_candidates(conn, request, warnings)
     if not candidates:
-        return OptimizeResult(request, [], 0, "greedy", ["没有候选产品满足过滤条件"])
+        warnings.append("没有候选产品满足过滤条件")
+        return OptimizeResult(request, [], 0, "greedy", warnings)
 
     solved = or_tools_allocate(candidates, request, warnings)
     if solved is None:
@@ -213,8 +234,14 @@ def optimize_portfolio(conn: sqlite3.Connection, request: OptimizeRequest) -> Op
     return result
 
 
-def load_candidates(conn: sqlite3.Connection, request: OptimizeRequest) -> list[Candidate]:
+def load_candidates(
+    conn: sqlite3.Connection,
+    request: OptimizeRequest,
+    warnings: list[str] | None = None,
+) -> list[Candidate]:
     scored = score_products(conn, currency="元", min_nav_points=60)
+    excluded_codes = set(normalize_product_codes(request.excluded_product_codes))
+    quota_overrides = normalize_quota_overrides(request.quota_overrides)
     frontier_keys: set[tuple[str, str]] = set()
     if request.use_pareto_frontier:
         rows = [_numeric_score_row(item) for item in scored]
@@ -229,8 +256,11 @@ def load_candidates(conn: sqlite3.Connection, request: OptimizeRequest) -> list[
         for row in conn.execute("SELECT product_code, saa_code, manager FROM products")
     }
     candidates: list[Candidate] = []
+    missing_quota_count = 0
     for item in scored:
         key = (item.product_code, item.saa_code)
+        if item.product_code.upper() in excluded_codes:
+            continue
         if request.use_pareto_frontier and key not in frontier_keys:
             continue
         if risk_rank(item.risk_level) > risk_rank(request.max_risk_level):
@@ -243,8 +273,15 @@ def load_candidates(conn: sqlite3.Connection, request: OptimizeRequest) -> list[
             continue
         if item.blended_annualized is None:
             continue
-        quota_amount = parse_quota_amount(item.remaining_quota_text)
-        if quota_amount is not None and quota_amount < request.min_allocation:
+        override_quota = quota_overrides.get(item.product_code.upper())
+        if override_quota is not None:
+            quota_amount = override_quota
+        else:
+            quota_amount = parse_quota_amount(item.remaining_quota_text)
+            if quota_amount is None:
+                missing_quota_count += 1
+                quota_amount = 0.0
+        if quota_amount < request.min_allocation:
             continue
         candidates.append(
             Candidate(
@@ -268,6 +305,10 @@ def load_candidates(conn: sqlite3.Connection, request: OptimizeRequest) -> list[
                 pay_time_rule=item.pay_time_rule,
                 is_pareto_frontier=key in frontier_keys,
             )
+        )
+    if warnings is not None and missing_quota_count:
+        warnings.append(
+            f"有 {missing_quota_count} 个候选产品未获取到可解析的剩余额度，已按额度 0 处理并从求解中排除"
         )
     return sorted(candidates, key=lambda c: (c.expected_return_pct, c.score), reverse=True)
 
@@ -401,8 +442,7 @@ def greedy_allocate(
         return amount
 
     # Satisfy liquidity constraints from short to long.
-    for days in LIQUIDITY_THRESHOLDS:
-        required = request.liquidity_requirements[days]
+    for days, required in request.liquidity_requirements.items():
         while available(days) + 1e-6 < required:
             gap = required - available(days)
             eligible = [c for c in candidates if c.lock_days <= days and capacity(c) > 0]
@@ -447,7 +487,10 @@ def improve_allocations(
             continue
         current_receiver = selected.get(receiver_key)
         receiver_amount = current_receiver.amount if current_receiver else 0.0
-        receiver_cap = max(0.0, per_product_cap - receiver_amount)
+        receiver_limit = per_product_cap
+        if receiver.quota_amount is not None:
+            receiver_limit = min(receiver_limit, receiver.quota_amount)
+        receiver_cap = max(0.0, receiver_limit - receiver_amount)
         if receiver_cap <= 0:
             continue
         donors = sorted(
@@ -498,6 +541,49 @@ def risk_rank(risk_level: str) -> int:
     if risk_level in {"R1", "R2", "R3", "R4", "R5"}:
         return int(risk_level[-1])
     return 9
+
+
+def normalize_product_codes(values: object) -> tuple[str, ...]:
+    if values is None:
+        return ()
+    raw_items = values if isinstance(values, (list, tuple, set)) else [values]
+    codes: list[str] = []
+    import re
+
+    for item in raw_items:
+        for token in re.split(r"[\s,，;；]+", str(item or "")):
+            code = token.strip().upper()
+            if code and code not in codes:
+                codes.append(code)
+    return tuple(codes)
+
+
+def normalize_quota_overrides(values: object) -> dict[str, float]:
+    if values is None:
+        return {}
+    if isinstance(values, dict):
+        raw_text = "\n".join(f"{key}={value}" for key, value in values.items())
+    elif isinstance(values, (list, tuple, set)):
+        raw_text = "\n".join(str(item or "") for item in values)
+    else:
+        raw_text = str(values or "")
+
+    overrides: dict[str, float] = {}
+    import re
+
+    pattern = re.compile(
+        r"([A-Za-z0-9]+)\s*[:=：]\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(亿|万)?"
+    )
+    for match in pattern.finditer(raw_text):
+        code = match.group(1).upper()
+        amount = float(match.group(2).replace(",", ""))
+        unit = match.group(3) or ""
+        if unit == "亿":
+            amount *= 100_000_000
+        elif unit == "万":
+            amount *= 10_000
+        overrides[code] = amount
+    return overrides
 
 
 def parse_quota_amount(text: str) -> float | None:

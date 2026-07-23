@@ -1,103 +1,337 @@
 from __future__ import annotations
 
 import argparse
-import html
+import ipaddress
 import json
+import os
 import re
+import socket
+import sqlite3
 import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .db import connect, init_db
-from .optimizer import OptimizeRequest, optimize_portfolio, parse_quota_amount
+from .optimizer import (
+    OptimizeRequest,
+    normalize_product_codes,
+    normalize_quota_overrides,
+    optimize_portfolio,
+    parse_quota_amount,
+)
 from .scoring import score_products
+from .webui_security import (
+    normalize_allowed_hosts,
+    security_response_headers,
+    validate_host_headers,
+    validate_mutation_headers,
+)
 
 
 DEFAULT_DB = Path("data/cmb_wealth.sqlite3")
+DEFAULT_PORT = 8792
 DEFAULT_BUCKETS = ["T+1/活钱", "7-14天", "30天", "90天", "180天", "270天", "1年左右"]
+DEFAULT_MAGICDNS_HOST = "mac-mini"
+MAGICDNS_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+TAILSCALE_IPV4_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+KIT_VERSION = "0.2.3"
+DESIGN_PROFILE = "apple-native-1"
+DESIGN_VERSION = "0.3.2"
+STATIC_ROOT = Path(__file__).with_name("webui_static")
+STATIC_ASSETS = {
+    "/assets/tokens.css": ("tokens.css", "text/css; charset=utf-8"),
+    "/assets/primitives.css": ("primitives.css", "text/css; charset=utf-8"),
+    "/assets/cmb.css": ("cmb.css", "text/css; charset=utf-8"),
+    "/assets/pui.js": ("pui.js", "text/javascript; charset=utf-8"),
+    "/assets/app.js": ("app.js", "text/javascript; charset=utf-8"),
+}
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+PRODUCT_PAGE_SIZE = 40
+MAX_PRODUCT_PAGE_SIZE = 80
+PRODUCT_QUERY_FIELDS = {"bucket", "direction", "limit", "offset", "risk", "search", "sort"}
+PRODUCT_SORT_FIELDS = {
+    "annualized_vol_pct",
+    "blended_annualized",
+    "lock_days",
+    "max_drawdown_pct",
+    "nav_points",
+    "quota_amount",
+    "six_month_annualized",
+    "total_score",
+}
+PRODUCT_NUMERIC_SORT_FIELDS = PRODUCT_SORT_FIELDS
+OPTIMIZE_FIELDS = {
+    "allowed_buckets",
+    "excluded_product_codes",
+    "liquidity_1d",
+    "liquidity_7d",
+    "liquidity_30d",
+    "liquidity_90d",
+    "liquidity_constraints",
+    "max_drawdown_pct",
+    "max_product_pct",
+    "max_products",
+    "max_risk",
+    "max_volatility_pct",
+    "min_allocation",
+    "quota_overrides",
+    "total_amount",
+    "use_pareto_frontier",
+}
+NUMERIC_FIELDS = {
+    "liquidity_1d",
+    "liquidity_7d",
+    "liquidity_30d",
+    "liquidity_90d",
+    "max_drawdown_pct",
+    "max_product_pct",
+    "max_products",
+    "max_volatility_pct",
+    "min_allocation",
+    "total_amount",
+}
+CommandRunner = Callable[[tuple[str, ...]], str]
+
+
+class HostResolutionError(RuntimeError):
+    """Raised when the WebUI bind address is outside the documented boundary."""
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cmb-wealth-webui")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8791)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--db", default=str(DEFAULT_DB))
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="额外允许的精确 Host 名称；可重复。",
+    )
     args = parser.parse_args(argv)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db, args.port))
-    print(f"CMB Wealth Web UI: http://{args.host}:{args.port}/")
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        return 0
+        run_server(
+            host=args.host,
+            port=args.port,
+            db_path=args.db,
+            allowed_hosts=args.allowed_host,
+        )
+    except HostResolutionError as exc:
+        parser.error(str(exc))
     return 0
 
 
-def make_handler(db_path: str, port: int):
+def run_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_PORT,
+    db_path: str | Path = DEFAULT_DB,
+    allowed_hosts: Sequence[str] = (),
+) -> None:
+    bind_host = validate_bind_host(host)
+    handler = make_handler(
+        str(db_path),
+        bind_host=bind_host,
+        allowed_hosts=allowed_hosts,
+    )
+    server = ThreadingHTTPServer((bind_host, port), handler)
+    print(f"CMB Wealth Web UI: http://{bind_host}:{port}/")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return
+
+
+def make_handler(
+    db_path: str,
+    *,
+    bind_host: str = "127.0.0.1",
+    allowed_hosts: Sequence[str] = (),
+):
+    host_allowlist = allowed_hosts_for_bind(bind_host, extra_hosts=allowed_hosts)
+
     class Handler(BaseHTTPRequestHandler):
+        server_version = "CMBWealthWebUI/0.3"
+        sys_version = ""
+
+        def end_headers(self) -> None:
+            for key, value in security_response_headers(KIT_VERSION).items():
+                self.send_header(key, value)
+            super().end_headers()
+
+        def _enforce_host(self) -> tuple[str, int] | None:
+            try:
+                return validate_host_headers(
+                    self.headers,
+                    allowed_hosts=host_allowlist,
+                    server_port=int(self.server.server_port),
+                )
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return None
+
         def do_GET(self) -> None:  # noqa: N802
+            if self._enforce_host() is None:
+                return
             parsed = urlparse(self.path)
-            if parsed.path in {"", "/"}:
-                self._send_html(render_page(load_status(db_path, port)))
+            path = parsed.path
+            try:
+                if path in {"", "/", "/index.html"}:
+                    self._send_html(render_page())
+                    return
+                if path in STATIC_ASSETS:
+                    filename, content_type = STATIC_ASSETS[path]
+                    self._send_bytes(
+                        (STATIC_ROOT / filename).read_bytes(),
+                        content_type=content_type,
+                    )
+                    return
+                if path == "/healthz":
+                    payload = load_health(db_path)
+                    status = HTTPStatus.OK if payload["ok"] else HTTPStatus.SERVICE_UNAVAILABLE
+                    self._send_json(payload, status=status)
+                    return
+                if path == "/api/status":
+                    self._send_json(load_status(db_path, int(self.server.server_port)))
+                    return
+                if path == "/api/products":
+                    query = parse_products_query(parsed.query)
+                    self._send_json(query_products(db_path, **query))
+                    return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
-            if parsed.path == "/api/status":
-                self._send_json(load_status(db_path, port))
+            except (OSError, sqlite3.Error) as exc:
+                self._send_json(
+                    {"error": f"数据源不可用：{exc}"},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
                 return
-            if parsed.path == "/api/products":
-                self._send_json({"products": load_products(db_path)})
+            except Exception as exc:  # noqa: BLE001 - return a bounded local API error.
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
+            request_authority = self._enforce_host()
+            if request_authority is None:
+                return
             parsed = urlparse(self.path)
             if parsed.path not in {"/optimize", "/api/optimize"}:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             try:
-                if self.headers.get("Content-Type", "").startswith("application/json"):
-                    form = json.loads(
-                        self.rfile.read(int(self.headers.get("Content-Length") or "0")) or b"{}"
-                    )
-                else:
-                    form = parse_qs(
-                        self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode(
-                            "utf-8"
-                        ),
-                        keep_blank_values=True,
-                    )
-                request = request_from_mapping(form)
-                with connect(db_path) as conn:
+                validate_mutation_headers(
+                    self.headers,
+                    request_authority=request_authority,
+                )
+                values = validate_optimize_payload(self._read_json_body())
+                request = request_from_mapping(values)
+                with connect_readonly(db_path) as conn:
                     result = optimize_portfolio(conn, request)
                 self._send_json(result.to_dict())
-            except Exception as exc:  # noqa: BLE001
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, sqlite3.Error) as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except Exception as exc:  # noqa: BLE001 - optimizer errors are user-visible here.
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+        def _reject_unsupported_mutation(self) -> None:
+            if self._enforce_host() is None:
+                return
+            self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
+
+        do_DELETE = _reject_unsupported_mutation
+        do_PATCH = _reject_unsupported_mutation
+        do_PUT = _reject_unsupported_mutation
+
+        def _read_json_body(self) -> object:
+            content_lengths = self.headers.get_all("Content-Length") or []
+            if len(content_lengths) != 1 or not content_lengths[0].isdigit():
+                raise ValueError("exactly one valid Content-Length header is required")
+            length = int(content_lengths[0])
+            if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
+                raise ValueError("optimization payload size is invalid")
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def _send_bytes(
+            self,
+            body: bytes,
+            *,
+            content_type: str,
+            status: HTTPStatus = HTTPStatus.OK,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # Browser verification intentionally closes short-lived pages;
+                # a disconnected reader is not an application failure.
+                return
+
+        def _send_html(self, body: str, *, status: HTTPStatus = HTTPStatus.OK) -> None:
+            self._send_bytes(
+                body.encode("utf-8"),
+                content_type="text/html; charset=utf-8",
+                status=status,
+            )
+
+        def _send_json(
+            self,
+            data: Mapping[str, Any],
+            *,
+            status: HTTPStatus = HTTPStatus.OK,
+        ) -> None:
+            self._send_bytes(
+                json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                content_type="application/json; charset=utf-8",
+                status=status,
+            )
 
         def log_message(self, fmt: str, *args: object) -> None:
             return
 
-        def _send_html(self, body: str) -> None:
-            payload = body.encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def _send_json(self, data: object, status: HTTPStatus = HTTPStatus.OK) -> None:
-            payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
     return Handler
 
 
-def load_status(db_path: str, port: int) -> dict:
-    with connect(db_path) as conn:
-        init_db(conn)
+def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
+    path = Path(db_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"数据库不存在：{path}")
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def load_health(db_path: str | Path) -> dict[str, Any]:
+    try:
+        with connect_readonly(db_path) as conn:
+            conn.execute("SELECT 1").fetchone()
+    except (OSError, sqlite3.Error):
+        ok = False
+    else:
+        ok = True
+    return {
+        "app": "cmb-wealth-analysis",
+        "database": "ready" if ok else "unavailable",
+        "design_profile": DESIGN_PROFILE,
+        "design_version": DESIGN_VERSION,
+        "kit_version": KIT_VERSION,
+        "ok": ok,
+    }
+
+
+def load_status(db_path: str | Path, port: int) -> dict[str, Any]:
+    with connect_readonly(db_path) as conn:
         latest_run = conn.execute(
             "SELECT started_at, ended_at, status, product_count FROM runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
@@ -107,26 +341,33 @@ def load_status(db_path: str, port: int) -> dict:
             "SELECT COUNT(*) FROM products WHERE public_buyable_estimate = 1"
         ).fetchone()[0]
     tailscale_ip = detect_tailscale_ip()
+    magicdns_host = magicdns_access_host()
     return {
+        "buckets": DEFAULT_BUCKETS,
+        "design_profile": DESIGN_PROFILE,
+        "design_version": DESIGN_VERSION,
+        "kit_version": KIT_VERSION,
+        "latest_run": dict(latest_run) if latest_run else None,
+        "nav_points": nav_points,
+        "ok": True,
         "products": products,
         "public_buyable_estimate": buyable,
-        "nav_points": nav_points,
-        "latest_run": dict(latest_run) if latest_run else None,
         "urls": {
             "local": f"http://127.0.0.1:{port}/",
-            "tailscale": f"http://{tailscale_ip}:{port}/" if tailscale_ip else "",
+            "tailscale": f"http://{magicdns_host}:{port}/",
         },
+        "binds": {"tailscale": tailscale_ip},
     }
 
 
-def load_products(db_path: str) -> list[dict]:
-    with connect(db_path) as conn:
+def load_products(db_path: str | Path) -> list[dict[str, Any]]:
+    with connect_readonly(db_path) as conn:
         manager_map = {
             (row["product_code"], row["saa_code"]): row["manager"] or ""
             for row in conn.execute("SELECT product_code, saa_code, manager FROM products")
         }
         items = score_products(conn, currency="元", min_nav_points=60)
-    rows: list[dict] = []
+    rows: list[dict[str, Any]] = []
     for item in items:
         row = item.as_row()
         key = (item.product_code, item.saa_code)
@@ -137,7 +378,148 @@ def load_products(db_path: str) -> list[dict]:
     return rows
 
 
-def request_from_mapping(values: dict) -> OptimizeRequest:
+def parse_products_query(query: str) -> dict[str, Any]:
+    values = parse_qs(query, keep_blank_values=True, strict_parsing=False)
+    unknown = set(values) - PRODUCT_QUERY_FIELDS
+    if unknown:
+        raise ValueError(f"unknown product query fields: {', '.join(sorted(unknown))}")
+    if any(len(items) != 1 for items in values.values()):
+        raise ValueError("product query fields must appear exactly once")
+
+    def scalar(name: str, default: str = "") -> str:
+        value = (values.get(name) or [default])[0].strip()
+        if len(value) > 100:
+            raise ValueError(f"product query field is too long: {name}")
+        return value
+
+    try:
+        limit = int(scalar("limit", str(PRODUCT_PAGE_SIZE)))
+        offset = int(scalar("offset", "0"))
+    except ValueError as exc:
+        raise ValueError("product limit and offset must be integers") from exc
+    if not 1 <= limit <= MAX_PRODUCT_PAGE_SIZE:
+        raise ValueError(f"product limit must be between 1 and {MAX_PRODUCT_PAGE_SIZE}")
+    if not 0 <= offset <= 100_000:
+        raise ValueError("product offset is outside the supported range")
+
+    bucket = scalar("bucket")
+    if bucket and bucket not in DEFAULT_BUCKETS:
+        raise ValueError("unsupported product bucket")
+    risk = scalar("risk")
+    if risk and risk not in {"R1", "R2", "R3"}:
+        raise ValueError("unsupported product risk")
+    sort = scalar("sort", "total_score")
+    if sort not in PRODUCT_SORT_FIELDS:
+        raise ValueError("unsupported product sort field")
+    direction = scalar("direction", "desc")
+    if direction not in {"asc", "desc"}:
+        raise ValueError("unsupported product sort direction")
+    return {
+        "bucket": bucket,
+        "direction": direction,
+        "limit": limit,
+        "offset": offset,
+        "risk": risk,
+        "search": scalar("search"),
+        "sort": sort,
+    }
+
+
+def query_products(
+    db_path: str | Path,
+    *,
+    bucket: str = "",
+    direction: str = "desc",
+    limit: int = PRODUCT_PAGE_SIZE,
+    offset: int = 0,
+    risk: str = "",
+    search: str = "",
+    sort: str = "total_score",
+) -> dict[str, Any]:
+    rows = load_products(db_path)
+    needle = search.casefold()
+    filtered = [
+        item
+        for item in rows
+        if (not bucket or item.get("bucket") == bucket)
+        and (not risk or str(item.get("risk_level") or "").startswith(risk))
+        and (
+            not needle
+            or needle
+            in " ".join(
+                str(item.get(field) or "")
+                for field in ("product_code", "saa_code", "name", "manager")
+            ).casefold()
+        )
+    ]
+
+    def sortable(item: Mapping[str, Any]) -> tuple[bool, float | str]:
+        value = item.get(sort)
+        missing = value is None or value == ""
+        if sort in PRODUCT_NUMERIC_SORT_FIELDS:
+            try:
+                normalized: float | str = float(str(value).replace(",", ""))
+            except (TypeError, ValueError):
+                missing = True
+                normalized = 0.0
+        else:
+            normalized = str(value or "").casefold()
+        return missing, normalized
+
+    present = [item for item in filtered if not sortable(item)[0]]
+    missing = [item for item in filtered if sortable(item)[0]]
+    present.sort(key=lambda item: sortable(item)[1], reverse=direction == "desc")
+    ordered = present + missing
+    return {
+        "count": len(ordered),
+        "limit": limit,
+        "offset": offset,
+        "products": ordered[offset : offset + limit],
+    }
+
+
+def validate_optimize_payload(payload: object) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("optimization payload must be a JSON object")
+    unknown = set(payload) - OPTIMIZE_FIELDS
+    if unknown:
+        raise ValueError(f"unknown optimization fields: {', '.join(sorted(unknown))}")
+
+    for key, value in payload.items():
+        if key == "allowed_buckets":
+            if not isinstance(value, list) or len(value) > len(DEFAULT_BUCKETS):
+                raise ValueError("allowed_buckets must be a bounded list")
+            if any(not isinstance(item, str) or item not in DEFAULT_BUCKETS for item in value):
+                raise ValueError("allowed_buckets contains an unsupported value")
+            continue
+        if key == "liquidity_constraints":
+            if not isinstance(value, list) or len(value) > 20:
+                raise ValueError("liquidity_constraints must be a bounded list")
+            for item in value:
+                if not isinstance(item, dict) or set(item) - {"days", "amount"}:
+                    raise ValueError("invalid liquidity constraint")
+                if any(isinstance(part, (dict, list, bool)) for part in item.values()):
+                    raise ValueError("invalid liquidity constraint value")
+                if any(len(str(part)) > 64 for part in item.values()):
+                    raise ValueError("liquidity constraint value is too long")
+            continue
+        if isinstance(value, (dict, list)):
+            raise ValueError(f"invalid scalar value for {key}")
+        if len(str(value)) > 4096:
+            raise ValueError(f"value is too long for {key}")
+        if key in NUMERIC_FIELDS and str(value).strip():
+            try:
+                float(str(value).replace(",", ""))
+            except ValueError as exc:
+                raise ValueError(f"{key} must be numeric") from exc
+
+    risk = str(payload.get("max_risk") or "R2")
+    if risk not in {"R1", "R2", "R3"}:
+        raise ValueError("max_risk must be R1, R2, or R3")
+    return payload
+
+
+def request_from_mapping(values: Mapping[str, Any]) -> OptimizeRequest:
     buckets = values.get("allowed_buckets") or []
     if isinstance(buckets, str):
         buckets = [buckets]
@@ -152,6 +534,7 @@ def request_from_mapping(values: dict) -> OptimizeRequest:
         liquidity_7d=to_float(first(values, "liquidity_7d")),
         liquidity_30d=to_float(first(values, "liquidity_30d")),
         liquidity_90d=to_float(first(values, "liquidity_90d")),
+        liquidity_constraints=extract_liquidity_constraints(values),
         max_products=int(to_float(first(values, "max_products"), 6)),
         max_product_pct=pct,
         min_allocation=to_float(first(values, "min_allocation"), 1000),
@@ -160,18 +543,69 @@ def request_from_mapping(values: dict) -> OptimizeRequest:
         max_drawdown_pct=optional_float(first(values, "max_drawdown_pct")),
         max_volatility_pct=optional_float(first(values, "max_volatility_pct")),
         allowed_buckets=tuple(str(item) for item in buckets),
+        excluded_product_codes=normalize_product_codes(first(values, "excluded_product_codes")),
+        quota_overrides=normalize_quota_overrides(first(values, "quota_overrides")),
     )
 
 
-def render_page(status: dict) -> str:
-    status_json = json.dumps(status, ensure_ascii=False).replace("</", "<\\/")
-    buckets_json = json.dumps(DEFAULT_BUCKETS, ensure_ascii=False).replace("</", "<\\/")
-    return HTML_TEMPLATE.replace("__STATUS_JSON__", status_json).replace(
-        "__BUCKETS_JSON__", buckets_json
-    )
+def extract_liquidity_constraints(values: Mapping[str, Any]) -> tuple[tuple[int, float], ...]:
+    constraints: list[tuple[int, float]] = []
+
+    def add(days_value: object, amount_value: object) -> None:
+        days_text = str(days_value or "").strip()
+        amount_text = str(amount_value or "").strip()
+        if not days_text and not amount_text:
+            return
+        try:
+            days = int(float(days_text))
+            amount = float(amount_text.replace(",", ""))
+        except ValueError as exc:
+            raise ValueError("可用资金约束的天数和金额必须是数字") from exc
+        if days <= 0:
+            raise ValueError("可用资金约束的天数必须大于 0")
+        if amount < 0:
+            raise ValueError("可用资金约束的金额不能为负数")
+        if amount > 0:
+            constraints.append((days, amount))
+
+    raw = values.get("liquidity_constraints")
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                add(item.get("days"), item.get("amount"))
+            elif isinstance(item, str) and item.strip():
+                parsed = json.loads(item)
+                if isinstance(parsed, dict):
+                    add(parsed.get("days"), parsed.get("amount"))
+    elif isinstance(raw, dict):
+        add(raw.get("days"), raw.get("amount"))
+    elif isinstance(raw, str) and raw.strip():
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict):
+                    add(item.get("days"), item.get("amount"))
+        elif isinstance(parsed, dict):
+            add(parsed.get("days"), parsed.get("amount"))
+
+    days_values = values.get("liquidity_days") or []
+    amount_values = values.get("liquidity_amount") or []
+    if isinstance(days_values, str):
+        days_values = [days_values]
+    if isinstance(amount_values, str):
+        amount_values = [amount_values]
+    for days_value, amount_value in zip(days_values, amount_values, strict=False):
+        add(days_value, amount_value)
+
+    return tuple(constraints)
 
 
-def first(form: dict, key: str) -> str:
+def render_page(status: Mapping[str, Any] | None = None) -> str:
+    del status  # Kept for backwards-compatible callers; live data loads from /api/status.
+    return (STATIC_ROOT / "index.html").read_text(encoding="utf-8")
+
+
+def first(form: Mapping[str, Any], key: str) -> str:
     value = form.get(key)
     if isinstance(value, list):
         return str(value[0] if value else "")
@@ -193,7 +627,63 @@ def optional_float(value: object) -> float | None:
 
 
 def to_bool(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def validate_bind_host(value: str) -> str:
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError as exc:
+        raise HostResolutionError("绑定地址必须是明确的 loopback 或 Tailscale IP。") from exc
+    if address.is_loopback:
+        return str(address)
+    if isinstance(address, ipaddress.IPv4Address) and address in TAILSCALE_IPV4_NETWORK:
+        return str(address)
+    raise HostResolutionError("WebUI 只允许绑定 loopback 或当前 Tailnet 的 Tailscale IPv4。")
+
+
+def allowed_hosts_for_bind(
+    bind_host: str,
+    *,
+    extra_hosts: Sequence[str] = (),
+    command_runner: CommandRunner | None = None,
+) -> set[str]:
+    address = ipaddress.ip_address(bind_host)
+    candidates = [bind_host, *extra_hosts]
+    if address.is_loopback:
+        candidates.extend(("localhost", "127.0.0.1"))
+    else:
+        configured = magicdns_access_host()
+        candidates.extend((configured, configured.split(".", 1)[0]))
+        dns_name = resolve_tailscale_dns_name(command_runner=command_runner)
+        if dns_name:
+            candidates.extend((dns_name, dns_name.split(".", 1)[0]))
+        for hostname in (socket.gethostname(), socket.getfqdn()):
+            normalized = hostname.strip().rstrip(".")
+            if normalized:
+                candidates.append(normalized.split(".", 1)[0])
+    return normalize_allowed_hosts(candidates)
+
+
+def resolve_tailscale_dns_name(*, command_runner: CommandRunner | None = None) -> str | None:
+    runner = command_runner or _run_host_probe_command
+    commands = (
+        ("tailscale", "status", "--json"),
+        ("/Applications/Tailscale.app/Contents/MacOS/Tailscale", "status", "--json"),
+    )
+    for command in commands:
+        try:
+            payload = json.loads(runner(command))
+        except (HostResolutionError, json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        dns_name = str((payload.get("Self") or {}).get("DNSName") or "").rstrip(".")
+        if dns_name:
+            return dns_name
+    return None
 
 
 def detect_tailscale_ip() -> str:
@@ -206,536 +696,27 @@ def detect_tailscale_ip() -> str:
     return ""
 
 
-def escape(value: object) -> str:
-    return html.escape(str(value or ""))
+def magicdns_access_host() -> str:
+    """Return the human-facing Tailnet host without replacing bind evidence."""
+
+    configured = os.environ.get("CMB_WEALTH_MAGICDNS_HOST", DEFAULT_MAGICDNS_HOST).strip()
+    if MAGICDNS_HOST_RE.fullmatch(configured):
+        return configured
+    return DEFAULT_MAGICDNS_HOST
 
 
-HTML_TEMPLATE = """<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>招行理财分析</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --bg: #f5f6f8;
-      --panel: #ffffff;
-      --text: #1f2328;
-      --muted: #67717d;
-      --line: #d8dee4;
-      --accent: #c93443;
-      --accent-2: #2457a6;
-      --ok: #18794e;
-      --bad: #b42318;
-      --soft: #eef1f4;
-      --shadow: 0 1px 2px rgba(31, 35, 40, 0.05);
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #101214;
-        --panel: #181b1f;
-        --text: #e8eaed;
-        --muted: #9aa3ad;
-        --line: #30363d;
-        --soft: #20242a;
-        --shadow: none;
-      }
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      letter-spacing: 0;
-    }
-    header {
-      background: var(--panel);
-      border-bottom: 1px solid var(--line);
-      padding: 16px 22px 12px;
-      position: sticky;
-      top: 0;
-      z-index: 5;
-    }
-    h1 { font-size: 20px; line-height: 1.2; margin: 0 0 10px; font-weight: 700; }
-    .topline {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 18px;
-      flex-wrap: wrap;
-    }
-    .status {
-      color: var(--muted);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      font-size: 13px;
-    }
-    .links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      font-size: 13px;
-    }
-    .links a {
-      color: var(--accent-2);
-      text-decoration: none;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 5px 8px;
-      background: var(--bg);
-    }
-    .tabs {
-      display: flex;
-      gap: 2px;
-      border-bottom: 1px solid var(--line);
-      background: var(--panel);
-      padding: 0 22px;
-    }
-    .tab {
-      appearance: none;
-      border: 0;
-      border-bottom: 2px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      padding: 12px 14px 10px;
-      font: inherit;
-      font-weight: 650;
-      cursor: pointer;
-    }
-    .tab.active { color: var(--text); border-bottom-color: var(--accent); }
-    main { padding: 18px 22px 36px; }
-    .view { display: none; }
-    .view.active { display: block; }
-    .optimizer {
-      display: grid;
-      grid-template-columns: 360px minmax(0, 1fr);
-      gap: 18px;
-      align-items: start;
-    }
-    .panel {
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      box-shadow: var(--shadow);
-    }
-    .panel h2 {
-      font-size: 15px;
-      margin: 0;
-      padding: 12px 14px;
-      border-bottom: 1px solid var(--line);
-    }
-    form { padding: 14px; }
-    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-    .field { margin-bottom: 13px; min-width: 0; }
-    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-    input, select {
-      width: 100%;
-      min-width: 0;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 9px 10px;
-      background: var(--bg);
-      color: var(--text);
-      font: inherit;
-    }
-    .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
-    .check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); }
-    .check input { width: auto; }
-    .primary {
-      width: 100%;
-      border: 0;
-      border-radius: 6px;
-      padding: 11px 12px;
-      background: var(--accent);
-      color: #fff;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .secondary {
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 8px 10px;
-      background: var(--panel);
-      color: var(--text);
-      cursor: pointer;
-      font: inherit;
-    }
-    .summary {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(130px, 1fr));
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-    .metric {
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 12px;
-      box-shadow: var(--shadow);
-    }
-    .metric .value { font-size: 22px; line-height: 1.25; font-weight: 750; margin-top: 3px; }
-    .table-wrap { overflow: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td {
-      padding: 10px 12px;
-      border-bottom: 1px solid var(--line);
-      text-align: left;
-      vertical-align: top;
-      white-space: nowrap;
-    }
-    td.name { white-space: normal; min-width: 260px; }
-    th {
-      color: var(--muted);
-      font-weight: 700;
-      background: var(--soft);
-      position: sticky;
-      top: 0;
-      z-index: 1;
-    }
-    tr:last-child td { border-bottom: 0; }
-    .ok { color: var(--ok); font-weight: 700; }
-    .bad { color: var(--bad); font-weight: 700; }
-    .warn {
-      color: var(--bad);
-      border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
-      background: color-mix(in srgb, var(--bad) 8%, transparent);
-      border-radius: 6px;
-      padding: 10px 12px;
-      margin-bottom: 12px;
-      font-size: 13px;
-    }
-    .empty {
-      color: var(--muted);
-      padding: 22px;
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 6px;
-    }
-    .toolbar {
-      display: grid;
-      grid-template-columns: minmax(220px, 1.5fr) repeat(4, minmax(120px, 1fr)) auto;
-      gap: 10px;
-      align-items: end;
-      margin-bottom: 12px;
-    }
-    .count { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
-    .subtle { color: var(--muted); font-size: 12px; }
-    @media (max-width: 980px) {
-      .optimizer { grid-template-columns: 1fr; }
-      .summary { grid-template-columns: 1fr 1fr; }
-      .toolbar { grid-template-columns: 1fr 1fr; }
-    }
-    @media (max-width: 620px) {
-      header, main { padding-left: 14px; padding-right: 14px; }
-      .tabs { padding: 0 14px; overflow-x: auto; }
-      .summary, .grid2, .checks, .toolbar { grid-template-columns: 1fr; }
-      th, td { padding: 9px 10px; }
-    }
-  </style>
-</head>
-<body>
-  <header>
-    <div class="topline">
-      <div>
-        <h1>招行理财分析</h1>
-        <div class="status" id="statusLine"></div>
-      </div>
-      <div class="links" id="addressLinks"></div>
-    </div>
-  </header>
-  <nav class="tabs" aria-label="views">
-    <button class="tab active" data-tab="optimize">组合优化</button>
-    <button class="tab" data-tab="products">全量产品</button>
-  </nav>
-  <main>
-    <section class="view active" id="view-optimize">
-      <div class="optimizer">
-        <div class="panel">
-          <h2>约束</h2>
-          <form id="optimizeForm">
-            <div class="field"><label>总金额</label><input name="total_amount" inputmode="decimal" value="500000"></div>
-            <div class="grid2">
-              <div class="field"><label>T+1 可用</label><input name="liquidity_1d" inputmode="decimal" value="100000"></div>
-              <div class="field"><label>7天可用</label><input name="liquidity_7d" inputmode="decimal" value="0"></div>
-              <div class="field"><label>30天可用</label><input name="liquidity_30d" inputmode="decimal" value="200000"></div>
-              <div class="field"><label>90天可用</label><input name="liquidity_90d" inputmode="decimal" value="300000"></div>
-            </div>
-            <div class="grid2">
-              <div class="field"><label>最多产品数</label><input name="max_products" inputmode="numeric" value="6"></div>
-              <div class="field"><label>单产品上限 %</label><input name="max_product_pct" inputmode="decimal" value="30"></div>
-              <div class="field"><label>最小投入</label><input name="min_allocation" inputmode="decimal" value="1000"></div>
-              <div class="field"><label>风险上限</label><select name="max_risk"><option>R1</option><option selected>R2</option><option>R3</option></select></div>
-            </div>
-            <div class="grid2">
-              <div class="field"><label>最大回撤 %</label><input name="max_drawdown_pct" inputmode="decimal"></div>
-              <div class="field"><label>年化波动 %</label><input name="max_volatility_pct" inputmode="decimal"></div>
-            </div>
-            <div class="field">
-              <label class="check"><input type="checkbox" name="use_pareto_frontier" checked> Pareto 前沿</label>
-            </div>
-            <div class="field">
-              <label>周期</label>
-              <div class="checks" id="bucketChecks"></div>
-            </div>
-            <button class="primary" type="submit">求解</button>
-          </form>
-        </div>
-        <div id="optimizerResult"><div class="empty">尚未求解。</div></div>
-      </div>
-    </section>
-    <section class="view" id="view-products">
-      <div class="toolbar">
-        <div class="field"><label>搜索</label><input id="productSearch" placeholder="代码、名称、发行方"></div>
-        <div class="field"><label>周期</label><select id="bucketFilter"><option value="">全部</option></select></div>
-        <div class="field"><label>风险</label><select id="riskFilter"><option value="">全部</option><option>R1</option><option>R2</option><option>R3</option></select></div>
-        <div class="field"><label>排序字段</label><select id="sortField"></select></div>
-        <div class="field"><label>方向</label><select id="sortDirection"><option value="desc">降序</option><option value="asc">升序</option></select></div>
-        <button class="secondary" id="reloadProducts" type="button">刷新</button>
-      </div>
-      <p class="count" id="productCount"></p>
-      <div class="panel table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>产品</th><th>周期</th><th>风险</th><th>评分</th><th>预期年化</th>
-              <th>近6月</th><th>回撤/波动</th><th>净值点</th><th>额度</th><th>申赎规则</th>
-            </tr>
-          </thead>
-          <tbody id="productRows"></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-  <script>
-    const initialStatus = __STATUS_JSON__;
-    const buckets = __BUCKETS_JSON__;
-    let products = [];
-    const sortFields = [
-      ["total_score", "总分"],
-      ["blended_annualized", "预期年化"],
-      ["six_month_annualized", "近6月"],
-      ["max_drawdown_pct", "最大回撤"],
-      ["annualized_vol_pct", "年化波动"],
-      ["nav_points", "净值点"],
-      ["lock_days", "锁定天数"],
-      ["quota_amount", "剩余额度"]
-    ];
-
-    document.querySelectorAll(".tab").forEach((button) => {
-      button.addEventListener("click", () => {
-        document.querySelectorAll(".tab").forEach((tab) => tab.classList.remove("active"));
-        document.querySelectorAll(".view").forEach((view) => view.classList.remove("active"));
-        button.classList.add("active");
-        document.getElementById(`view-${button.dataset.tab}`).classList.add("active");
-      });
-    });
-
-    function init() {
-      renderStatus(initialStatus);
-      renderBuckets();
-      renderSortFields();
-      bindOptimizer();
-      bindProducts();
-      loadProducts();
-    }
-
-    function renderStatus(status) {
-      const latest = status.latest_run?.ended_at || "-";
-      document.getElementById("statusLine").innerHTML = [
-        `产品 ${status.products}`,
-        `公开可买 ${status.public_buyable_estimate}`,
-        `净值点 ${status.nav_points}`,
-        `最近抓取 ${escapeHtml(latest)}`
-      ].map((item) => `<span>${item}</span>`).join("");
-      const links = [];
-      if (status.urls?.local) links.push(`<a href="${status.urls.local}">本机 ${status.urls.local}</a>`);
-      if (status.urls?.tailscale) links.push(`<a href="${status.urls.tailscale}">Tailscale ${status.urls.tailscale}</a>`);
-      document.getElementById("addressLinks").innerHTML = links.join("");
-    }
-
-    function renderBuckets() {
-      document.getElementById("bucketChecks").innerHTML = buckets.map((bucket) =>
-        `<label class="check"><input type="checkbox" name="allowed_buckets" value="${escapeHtml(bucket)}" checked> ${escapeHtml(bucket)}</label>`
-      ).join("");
-      const filter = document.getElementById("bucketFilter");
-      buckets.forEach((bucket) => {
-        const option = document.createElement("option");
-        option.value = bucket;
-        option.textContent = bucket;
-        filter.appendChild(option);
-      });
-    }
-
-    function renderSortFields() {
-      const select = document.getElementById("sortField");
-      sortFields.forEach(([value, label]) => {
-        const option = document.createElement("option");
-        option.value = value;
-        option.textContent = label;
-        select.appendChild(option);
-      });
-    }
-
-    function bindOptimizer() {
-      document.getElementById("optimizeForm").addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const target = document.getElementById("optimizerResult");
-        target.innerHTML = `<div class="empty">求解中...</div>`;
-        const payload = formPayload(new FormData(event.currentTarget));
-        try {
-          const response = await fetch("/api/optimize", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify(payload)
-          });
-          const data = await response.json();
-          if (!response.ok) throw new Error(data.error || "求解失败");
-          target.innerHTML = renderOptimization(data);
-        } catch (error) {
-          target.innerHTML = `<div class="warn">${escapeHtml(error.message)}</div>`;
-        }
-      });
-    }
-
-    function bindProducts() {
-      ["productSearch", "bucketFilter", "riskFilter", "sortField", "sortDirection"].forEach((id) => {
-        document.getElementById(id).addEventListener("input", renderProducts);
-      });
-      document.getElementById("reloadProducts").addEventListener("click", loadProducts);
-    }
-
-    async function loadProducts() {
-      document.getElementById("productRows").innerHTML = `<tr><td class="subtle" colspan="10">加载中...</td></tr>`;
-      const response = await fetch("/api/products");
-      const data = await response.json();
-      products = data.products || [];
-      renderProducts();
-    }
-
-    function formPayload(form) {
-      const payload = {};
-      for (const [key, value] of form.entries()) {
-        if (key === "allowed_buckets") continue;
-        payload[key] = value;
-      }
-      payload.allowed_buckets = form.getAll("allowed_buckets");
-      payload.use_pareto_frontier = form.get("use_pareto_frontier") === "on";
-      return payload;
-    }
-
-    function renderOptimization(data) {
-      const warnings = (data.warnings || []).map((item) => `<div class="warn">${escapeHtml(item)}</div>`).join("");
-      const constraints = data.constraints.map((item) => `
-        <tr>
-          <td>${escapeHtml(item.name)}</td>
-          <td>${formatMoney(item.required)}</td>
-          <td>${formatMoney(item.available)}</td>
-          <td class="${item.ok ? "ok" : "bad"}">${item.ok ? "满足" : "未满足"}</td>
-        </tr>
-      `).join("");
-      const rows = data.allocations.map((line) => `
-        <tr>
-          <td class="name"><strong>${escapeHtml(line.product_code)}</strong><br>${escapeHtml(line.name)}</td>
-          <td>${escapeHtml(line.bucket)}<br><span class="subtle">${escapeHtml(line.term)}</span></td>
-          <td>${formatMoney(line.amount)}<br><span class="subtle">${formatPct(line.weight_pct)}</span></td>
-          <td>${formatPct(line.expected_return_pct)}<br><span class="subtle">${formatMoney(line.expected_income)}</span></td>
-          <td>${formatPct(line.max_drawdown_pct)}<br><span class="subtle">${formatPct(line.volatility_pct)}</span></td>
-          <td>${line.lock_days}</td>
-          <td>${line.nav_points}</td>
-          <td>${escapeHtml(line.remaining_quota_text || "-")}<br><span class="subtle">${escapeHtml(line.manager || "-")}</span></td>
-        </tr>
-      `).join("");
-      return `
-        ${warnings}
-        <div class="summary">
-          <div class="metric"><label>已分配</label><div class="value">${formatMoney(data.allocated_amount)}</div></div>
-          <div class="metric"><label>预期年化</label><div class="value">${formatPct(data.expected_return_pct)}</div></div>
-          <div class="metric"><label>预期年收益</label><div class="value">${formatMoney(data.expected_annual_income)}</div></div>
-          <div class="metric"><label>候选产品</label><div class="value">${data.candidate_count}</div></div>
-        </div>
-        <div class="panel table-wrap" style="margin-bottom:16px">
-          <h2>约束检查</h2>
-          <table><thead><tr><th>约束</th><th>要求</th><th>当前</th><th>状态</th></tr></thead><tbody>${constraints}</tbody></table>
-        </div>
-        <div class="panel table-wrap">
-          <h2>组合明细 <span class="subtle">${escapeHtml(data.method)}</span></h2>
-          <table><thead><tr><th>产品</th><th>周期</th><th>金额</th><th>收益</th><th>回撤/波动</th><th>锁定天</th><th>净值点</th><th>额度/发行方</th></tr></thead><tbody>${rows}</tbody></table>
-        </div>
-      `;
-    }
-
-    function renderProducts() {
-      const search = document.getElementById("productSearch").value.trim().toLowerCase();
-      const bucket = document.getElementById("bucketFilter").value;
-      const risk = document.getElementById("riskFilter").value;
-      const sortField = document.getElementById("sortField").value || "total_score";
-      const direction = document.getElementById("sortDirection").value === "asc" ? 1 : -1;
-      let rows = products.filter((item) => {
-        const text = `${item.product_code} ${item.saa_code} ${item.name} ${item.manager}`.toLowerCase();
-        return (!search || text.includes(search)) &&
-          (!bucket || item.bucket === bucket) &&
-          (!risk || String(item.risk_level || "").startsWith(risk));
-      });
-      rows.sort((a, b) => compareValues(a[sortField], b[sortField]) * direction);
-      document.getElementById("productCount").textContent = `${rows.length} / ${products.length}`;
-      document.getElementById("productRows").innerHTML = rows.map((item) => `
-        <tr>
-          <td class="name"><strong>${escapeHtml(item.product_code)}</strong><br>${escapeHtml(item.name)}<br><span class="subtle">${escapeHtml(item.manager || "-")}</span></td>
-          <td>${escapeHtml(item.bucket)}<br><span class="subtle">${escapeHtml(item.term)}</span></td>
-          <td>${escapeHtml(item.risk_level)}</td>
-          <td>${formatNumber(item.total_score, 2)}<br><span class="subtle">${formatNumber(item.stability_score, 2)}</span></td>
-          <td>${formatPct(item.blended_annualized)}</td>
-          <td>${formatPct(item.six_month_annualized)}</td>
-          <td>${formatPct(item.max_drawdown_pct)}<br><span class="subtle">${formatPct(item.annualized_vol_pct)}</span></td>
-          <td>${item.nav_points}<br><span class="subtle">${escapeHtml(item.first_nav_date)} - ${escapeHtml(item.last_nav_date)}</span></td>
-          <td>${escapeHtml(item.remaining_quota_text || "-")}</td>
-          <td class="name">${escapeHtml(item.buy_time_rule || "-")}<br><span class="subtle">${escapeHtml(item.redeem_way_rule || "")}</span></td>
-        </tr>
-      `).join("");
-    }
-
-    function compareValues(a, b) {
-      const na = numeric(a);
-      const nb = numeric(b);
-      if (Number.isFinite(na) || Number.isFinite(nb)) return na - nb;
-      return String(a || "").localeCompare(String(b || ""), "zh-CN");
-    }
-
-    function numeric(value) {
-      if (value === null || value === undefined || value === "") return Number.NEGATIVE_INFINITY;
-      const parsed = Number(String(value).replace(/,/g, ""));
-      return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
-    }
-
-    function formatMoney(value) {
-      const number = Number(value || 0);
-      return number.toLocaleString("zh-CN", {maximumFractionDigits: 2, minimumFractionDigits: 2});
-    }
-
-    function formatPct(value) {
-      if (value === null || value === undefined || value === "") return "-";
-      return `${formatNumber(value, 4)}%`;
-    }
-
-    function formatNumber(value, digits) {
-      const number = Number(value);
-      if (!Number.isFinite(number)) return "-";
-      return number.toFixed(digits);
-    }
-
-    function escapeHtml(value) {
-      return String(value ?? "").replace(/[&<>"']/g, (char) => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      }[char]));
-    }
-
-    init();
-  </script>
-</body>
-</html>"""
+def _run_host_probe_command(command: tuple[str, ...]) -> str:
+    try:
+        completed = subprocess.run(command, check=True, capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise HostResolutionError(f"未找到命令：{command[0]}。") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()
+        message = f"执行 `{' '.join(command)}` 失败。"
+        if detail:
+            message = f"{message}输出：{detail}"
+        raise HostResolutionError(message) from exc
+    return completed.stdout
 
 
 if __name__ == "__main__":

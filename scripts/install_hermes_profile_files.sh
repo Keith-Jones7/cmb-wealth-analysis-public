@@ -42,7 +42,7 @@ if [[ -n "$BOT_TOKEN_FILE" ]]; then
   {
     printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TOKEN"
     printf 'CMB_WEALTH_PROJECT=%s\n' "$PROJECT"
-    printf 'CMB_WEALTH_WEB_URL=http://127.0.0.1:8791/\n'
+    printf 'CMB_WEALTH_WEB_URL=http://127.0.0.1:8792/\n'
   } > "$PROFILE_DIR/.env"
 fi
 

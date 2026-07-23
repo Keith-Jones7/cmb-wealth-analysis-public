@@ -12,7 +12,7 @@ try:
 except Exception:
     text = ''
 match = re.search(r'\binet\s+(100\.\d+\.\d+\.\d+)\b', text)
-print(f"http://{match.group(1)}:8791/" if match else "")
+print(f"http://{match.group(1)}:8792/" if match else "")
 PY
 )"
 
@@ -40,7 +40,7 @@ OUT
     ;;
   web|webui)
     echo "CMB Wealth Web UI:"
-    echo "本机: http://127.0.0.1:8791/"
+    echo "本机: http://127.0.0.1:8792/"
     if [[ -n "$TAILSCALE_URL" ]]; then
       echo "Tailscale: $TAILSCALE_URL"
     fi
@@ -53,7 +53,7 @@ OUT
     ;;
   optimize)
     if [[ -z "$ARGS" ]]; then
-      echo "建议用 Web UI 设置约束：http://127.0.0.1:8791/"
+      echo "建议用 Web UI 设置约束：http://127.0.0.1:8792/"
       exit 0
     fi
     # shellcheck disable=SC2086

@@ -1,0 +1,215 @@
+/*
+ * Personal Utility UI tokens
+ * Design profile: apple-native-1 / design 0.3.2
+ * Source: personal-webui-kit
+ */
+:root {
+  color-scheme: dark;
+
+  /* Stable content plane. */
+  --bg: #0c0c0f;
+  --surface: #17171b;
+  --surface-2: #202025;
+  --surface-3: #2a2a31;
+  --text: #f5f5f7;
+  --text-2: #b7b7c0;
+  --text-3: #8d8d98;
+  --hairline: rgba(255, 255, 255, 0.1);
+  --accent: #78b5ff;
+  --accent-tint: rgba(120, 181, 255, 0.15);
+  --success: #62cf91;
+  --warning: #f3bd67;
+  --danger: #f18a8e;
+  --success-text: #70d89e;
+  --warning-text: #f4c477;
+  --danger-text: #f39a9e;
+  --success-tint: rgba(98, 207, 145, 0.13);
+  --warning-tint: rgba(243, 189, 103, 0.13);
+  --danger-tint: rgba(241, 138, 142, 0.13);
+  --context-blue-text: #8fc6ff;
+  --context-blue-tint: rgba(89, 166, 255, 0.16);
+  --context-purple-text: #c5adff;
+  --context-purple-tint: rgba(166, 126, 255, 0.16);
+  --context-teal-text: #76ddd5;
+  --context-teal-tint: rgba(73, 198, 189, 0.15);
+  --control: rgba(255, 255, 255, 0.075);
+  --control-strong: rgba(255, 255, 255, 0.12);
+  --focus: #a4ceff;
+
+  /* Functional material roles. */
+  --material-content: #17171b;
+  --material-content-raised: #202025;
+  --glass-fill: rgba(34, 34, 40, 0.74);
+  --glass-fill-strong: rgba(37, 37, 43, 0.9);
+  --glass-fallback: #25252b;
+  --glass-edge: rgba(255, 255, 255, 0.14);
+  --glass-highlight: rgba(255, 255, 255, 0.12);
+  --glass-shadow: 0 12px 34px rgba(0, 0, 0, 0.24);
+  --glass-shadow-strong: 0 24px 64px rgba(0, 0, 0, 0.38);
+  --glass-blur: 24px;
+  --glass-saturation: 150%;
+  --scroll-edge-soft: rgba(12, 12, 15, 0.34);
+  --scroll-edge-hard: rgba(12, 12, 15, 0.82);
+  --modal-dimming: rgba(0, 0, 0, 0.46);
+
+  /* 4px / 8px spatial system. */
+  --page-pad: 20px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Fixed, capsule and concentric geometry. */
+  --radius-control: 12px;
+  --radius-control-compact: 10px;
+  --radius-grouped: 22px;
+  --radius-grouped-dense: 16px;
+  --radius-glass: 20px;
+  --radius-overlay: 24px;
+  --inset-control: 6px;
+  --inset-overlay: 12px;
+  --control-height: 40px;
+  --content-width-reading: 840px;
+  --content-width-shell: 1120px;
+  --content-width-data: 1360px;
+
+  /* Motion is property-specific in primitives.css. */
+  --motion-duration-press: 120ms;
+  --motion-duration-control: 160ms;
+  --motion-duration-overlay: 200ms;
+  --motion-duration-panel: 280ms;
+  --motion-duration-morph: 240ms;
+  --motion-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --motion-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --motion-ease-panel: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-ease-morph: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Helvetica Neue", Arial, sans-serif;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f2f2f5;
+  --surface: #ffffff;
+  --surface-2: #f6f6f8;
+  --surface-3: #eaeaef;
+  --text: #1d1d1f;
+  --text-2: #5d5d66;
+  --text-3: #696973;
+  --hairline: rgba(29, 29, 31, 0.12);
+  --accent: #1562b7;
+  --accent-tint: rgba(21, 98, 183, 0.11);
+  --success: #37a960;
+  --warning: #db850d;
+  --danger: #df4c53;
+  --success-text: #176f38;
+  --warning-text: #82500d;
+  --danger-text: #a72c32;
+  --success-tint: rgba(55, 169, 96, 0.11);
+  --warning-tint: rgba(219, 133, 13, 0.11);
+  --danger-tint: rgba(223, 76, 83, 0.1);
+  --context-blue-text: #1d5f9f;
+  --context-blue-tint: rgba(35, 116, 202, 0.11);
+  --context-purple-text: #6d45a3;
+  --context-purple-tint: rgba(112, 72, 167, 0.1);
+  --context-teal-text: #0d6965;
+  --context-teal-tint: rgba(16, 125, 119, 0.1);
+  --control: rgba(60, 60, 67, 0.075);
+  --control-strong: rgba(60, 60, 67, 0.12);
+  --focus: #1562b7;
+  --material-content: #ffffff;
+  --material-content-raised: #f6f6f8;
+  --glass-fill: rgba(248, 248, 250, 0.76);
+  --glass-fill-strong: rgba(250, 250, 252, 0.91);
+  --glass-fallback: #f8f8fa;
+  --glass-edge: rgba(255, 255, 255, 0.78);
+  --glass-highlight: rgba(255, 255, 255, 0.7);
+  --glass-shadow: 0 12px 34px rgba(37, 37, 45, 0.1);
+  --glass-shadow-strong: 0 24px 64px rgba(37, 37, 45, 0.18);
+  --scroll-edge-soft: rgba(242, 242, 245, 0.35);
+  --scroll-edge-hard: rgba(242, 242, 245, 0.84);
+  --modal-dimming: rgba(21, 21, 24, 0.28);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #f2f2f5;
+    --surface: #ffffff;
+    --surface-2: #f6f6f8;
+    --surface-3: #eaeaef;
+    --text: #1d1d1f;
+    --text-2: #5d5d66;
+    --text-3: #696973;
+    --hairline: rgba(29, 29, 31, 0.12);
+    --accent: #1562b7;
+    --accent-tint: rgba(21, 98, 183, 0.11);
+    --success: #37a960;
+    --warning: #db850d;
+    --danger: #df4c53;
+    --success-text: #176f38;
+    --warning-text: #82500d;
+    --danger-text: #a72c32;
+    --success-tint: rgba(55, 169, 96, 0.11);
+    --warning-tint: rgba(219, 133, 13, 0.11);
+    --danger-tint: rgba(223, 76, 83, 0.1);
+    --context-blue-text: #1d5f9f;
+    --context-blue-tint: rgba(35, 116, 202, 0.11);
+    --context-purple-text: #6d45a3;
+    --context-purple-tint: rgba(112, 72, 167, 0.1);
+    --context-teal-text: #0d6965;
+    --context-teal-tint: rgba(16, 125, 119, 0.1);
+    --control: rgba(60, 60, 67, 0.075);
+    --control-strong: rgba(60, 60, 67, 0.12);
+    --focus: #1562b7;
+    --material-content: #ffffff;
+    --material-content-raised: #f6f6f8;
+    --glass-fill: rgba(248, 248, 250, 0.76);
+    --glass-fill-strong: rgba(250, 250, 252, 0.91);
+    --glass-fallback: #f8f8fa;
+    --glass-edge: rgba(255, 255, 255, 0.78);
+    --glass-highlight: rgba(255, 255, 255, 0.7);
+    --glass-shadow: 0 12px 34px rgba(37, 37, 45, 0.1);
+    --glass-shadow-strong: 0 24px 64px rgba(37, 37, 45, 0.18);
+    --scroll-edge-soft: rgba(242, 242, 245, 0.35);
+    --scroll-edge-hard: rgba(242, 242, 245, 0.84);
+    --modal-dimming: rgba(21, 21, 24, 0.28);
+  }
+}
+
+:root[data-pui-transparency="reduced"] {
+  --glass-fill: var(--glass-fallback);
+  --glass-fill-strong: var(--glass-fallback);
+  --glass-blur: 0px;
+  --glass-saturation: 100%;
+}
+
+:root[data-pui-contrast="more"] {
+  --hairline: color-mix(in srgb, currentColor 26%, transparent);
+  --glass-fill: var(--glass-fallback);
+  --glass-fill-strong: var(--glass-fallback);
+  --glass-edge: color-mix(in srgb, currentColor 34%, transparent);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass-fill: var(--glass-fallback);
+    --glass-fill-strong: var(--glass-fallback);
+    --glass-blur: 0px;
+    --glass-saturation: 100%;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --hairline: color-mix(in srgb, currentColor 26%, transparent);
+    --glass-fill: var(--glass-fallback);
+    --glass-fill-strong: var(--glass-fallback);
+    --glass-edge: color-mix(in srgb, currentColor 34%, transparent);
+  }
+}

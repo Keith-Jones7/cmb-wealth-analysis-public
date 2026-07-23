@@ -1,0 +1,11 @@
+{
+  "access": "local+tailnet",
+  "design_profile": "apple-native-1",
+  "design_version": "0.3.2",
+  "generated_at": "2026-07-23T00:00:00+08:00",
+  "kit_version": "0.2.3",
+  "magicdns_host": "mac-mini",
+  "port": 8792,
+  "project": "cmb-wealth-analysis-public",
+  "template": "python-stdlib"
+}

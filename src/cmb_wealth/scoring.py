@@ -106,7 +106,11 @@ def score_products(
         if not nav_metric or nav_metric["nav_points"] < min_nav_points:
             continue
         perf_metric = perf.get(key, {})
-        lock_days, bucket, maturity_like = classify_term(product["term"] or "")
+        lock_days, bucket, maturity_like = classify_term(
+            product["term"] or "",
+            product["redeem_way_rule"] or "",
+            product["pay_time_rule"] or "",
+        )
         blended = blended_annualized(perf_metric)
         if blended is None:
             continue
@@ -151,35 +155,162 @@ def score_products(
     return scored
 
 
-def classify_term(term: str) -> tuple[int, str, bool]:
+def classify_term(
+    term: str,
+    redeem_way_rule: str = "",
+    pay_time_rule: str = "",
+) -> tuple[int, str, bool]:
+    """Classify by the conservative number of calendar days until cash is usable.
+
+    The product ``term`` describes when redemption can be requested, while the
+    redemption and payment rules describe when the cash actually arrives.  A
+    business-day promise is converted to a conservative weekend-aware calendar
+    duration.  Unknown eligibility or arrival rules fail closed.
+    """
+
+    eligibility_text = " ".join(part for part in (term, redeem_way_rule) if part)
     maturity_like = "自动到期" in term or "封闭" in term
-    if term.startswith("赎回") and "到" in term:
-        return 1, "T+1/活钱", maturity_like
+    eligibility_days = _redemption_eligibility_days(eligibility_text)
 
-    day_match = re.search(r"(?:持有|持满|每)(\d+)[天日]", term)
+    arrival_days = _arrival_delay_days(pay_time_rule)
+    if arrival_days is None and "到" in term:
+        arrival_days = _arrival_delay_days(term)
+    if arrival_days is None and "到" in redeem_way_rule:
+        arrival_days = _arrival_delay_days(redeem_way_rule)
+
+    if eligibility_days is None or arrival_days is None:
+        return 999, "其他/需复核", maturity_like
+    return _bucket_days(eligibility_days + arrival_days, maturity_like)
+
+
+def _redemption_eligibility_days(rule: str) -> int | None:
+    normalized = _normalize_rule_numbers(rule)
+    day_match = re.search(
+        r"(?:持有|持满|最低持有|最短持有|每)\s*(\d+)\s*[天日]",
+        normalized,
+    )
     if day_match:
-        return _bucket_days(int(day_match.group(1)), maturity_like)
+        return int(day_match.group(1))
 
-    month_match = re.search(r"(?:每|持有|持满)?(\d+)\s*个月", term)
+    month_match = re.search(
+        r"(?:(?:每|持有|持满|最低持有|最短持有)?\s*(\d+)\s*个月"
+        r"|(?:每|持有|持满|最低持有|最短持有)\s*(\d+)\s*月)",
+        normalized,
+    )
     if month_match:
-        return _bucket_days(int(month_match.group(1)) * 30, maturity_like)
+        return int(month_match.group(1) or month_match.group(2)) * 30
 
-    year_match = re.search(r"(\d+)\s*年", term)
+    year_match = re.search(
+        r"(?:持有|持满|最低持有|最短持有|每)?\s*(\d+)\s*年",
+        normalized,
+    )
     if year_match:
-        return _bucket_days(int(year_match.group(1)) * 365, maturity_like)
+        return int(year_match.group(1)) * 365
 
-    if "每周" in term:
-        return 7, "7-14天", maturity_like
-    if "每月" in term:
-        return 30, "30天", maturity_like
-    if "每季" in term:
-        return 90, "90天", maturity_like
-    if "每半年" in term:
-        return 180, "180天", maturity_like
-    if "每日可赎" in term or "每日赎回" in term or "每日可申购赎回" in term or term == "每日可赎":
-        return 1, "T+1/活钱", maturity_like
+    if "每日可赎" in normalized or "每日赎回" in normalized or "每日可申购赎回" in normalized:
+        return 0
+    if normalized.startswith("赎回") and "到" in normalized:
+        return 0
+    if "每半年" in normalized:
+        return 180
+    if "每年" in normalized:
+        return 365
+    if "每季" in normalized:
+        return 90
+    if "每月" in normalized:
+        return 30
+    if "每周" in normalized:
+        return 7
+    return None
 
-    return 999, "其他/需复核", maturity_like
+
+def _arrival_delay_days(rule: str) -> int | None:
+    if not rule:
+        return None
+    normalized = _normalize_rule_numbers(rule)
+    if re.search(r"(?:实时|即时|当日)\s*到账", normalized):
+        return 0
+
+    delays = [float(value) for value in re.findall(r"(?i)T\s*\+\s*(\d+(?:\.\d+)?)", normalized)]
+    day_pattern = (
+        r"(\d+(?:\.\d+)?)\s*个?\s*"
+        r"(?:银行|证券交易所|证券|交易所|交易|国家法定)?"
+        r"(?:工作日|交易日|日)"
+        r"(?:内|后)?\s*(?:确认|到账|完成)"
+    )
+    delays.extend(float(value) for value in re.findall(day_pattern, normalized))
+    delays.extend(
+        float(value)
+        for value in re.findall(
+            r"(\d+(?:\.\d+)?)\s*个?\s*"
+            r"(?:银行|证券交易所|证券|交易所|交易|国家法定)?"
+            r"(?:工作日|交易日)(?:内|后)",
+            normalized,
+        )
+    )
+
+    staged = re.search(
+        r"后第?\s*(\d+(?:\.\d+)?)\s*个?\s*"
+        r"(?:银行|证券交易所|证券|交易所|交易|国家法定)?"
+        r"(?:工作日|交易日|日)\s*确认"
+        r".*?确认日后第?\s*(\d+(?:\.\d+)?)\s*个?\s*"
+        r"(?:银行|证券交易所|证券|交易所|交易|国家法定)?"
+        r"(?:工作日|交易日|日)(?:内)?\s*到账",
+        normalized,
+    )
+    if staged:
+        delays.append(float(staged.group(1)) + float(staged.group(2)))
+
+    if not delays and re.search(r"下(?:一|个)个?(?:国家法定|银行|证券|交易所)?工作日.*到账", rule):
+        delays.append(1.0)
+    if not delays:
+        return None
+
+    days = math.ceil(max(delays))
+    if _uses_business_days(normalized):
+        return _business_days_to_calendar_days(days)
+    return days
+
+
+def _normalize_rule_numbers(rule: str) -> str:
+    words = {
+        "一个": "1个",
+        "两个": "2个",
+        "三个": "3个",
+        "四个": "4个",
+        "五个": "5个",
+        "六个": "6个",
+        "七个": "7个",
+        "第一个": "第1个",
+        "第二个": "第2个",
+        "第三个": "第3个",
+        "第四个": "第4个",
+        "第五个": "第5个",
+        "第六个": "第6个",
+        "第七个": "第7个",
+    }
+    normalized = rule
+    for source, target in sorted(words.items(), key=lambda item: len(item[0]), reverse=True):
+        normalized = normalized.replace(source, target)
+    return normalized
+
+
+def _uses_business_days(rule: str) -> bool:
+    return bool(
+        re.search(
+            r"工作日|交易日|开放日|非工作日|非交易日|"
+            r"T\s*指[^。；]*(?:工作|交易|开放)",
+            rule,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _business_days_to_calendar_days(days: int) -> int:
+    if days <= 0:
+        return 0
+    full_weeks, remainder = divmod(days, 5)
+    return full_weeks * 7 + remainder + (2 if remainder else 0)
 
 
 def _bucket_days(days: int, maturity_like: bool) -> tuple[int, str, bool]:
@@ -318,7 +449,7 @@ def write_markdown_report(items: list[ScoredProduct], path: str | Path, top_n: i
         fh.write("- 收益 45 分：在同期限桶内比较 blended annualized return，优先近 6 月，其次近 3 月、成立以来、近 1 月。\n")
         fh.write("- 稳定性 25 分：同期限桶内比较最大回撤、年化波动率、负收益日比例，越低越好。\n")
         fh.write("- 数据充分性 15 分：净值点数量和历史表现窗口覆盖。\n")
-        fh.write("- 流动性 10 分：锁定期越短越高，自动到期/封闭类扣分。\n")
+        fh.write("- 流动性 10 分：资金可用期（持有/开放等待 + 到账）越短越高，自动到期/封闭类扣分。\n")
         fh.write("- 费用 5 分：申购/赎回费用越低越高。\n\n")
 
         fh.write(f"## 总 TOP {top_n}\n\n")
@@ -446,11 +577,23 @@ def _percentiles(
     if len(items) == 1:
         only = items[0]
         return {(only.product_code, only.saa_code): 1.0}
-    sorted_items = sorted(items, key=metric, reverse=higher_is_better)
+    ranked_items = sorted(
+        ((metric(item), item) for item in items),
+        key=lambda pair: pair[0],
+        reverse=higher_is_better,
+    )
     values: dict[tuple[str, str], float] = {}
-    denom = len(sorted_items) - 1
-    for idx, item in enumerate(sorted_items):
-        values[(item.product_code, item.saa_code)] = 1.0 - idx / denom
+    denom = len(ranked_items) - 1
+    start = 0
+    while start < len(ranked_items):
+        end = start + 1
+        while end < len(ranked_items) and ranked_items[end][0] == ranked_items[start][0]:
+            end += 1
+        average_rank = (start + end - 1) / 2
+        percentile = 1.0 - average_rank / denom
+        for _, item in ranked_items[start:end]:
+            values[(item.product_code, item.saa_code)] = percentile
+        start = end
     return values
 
 
