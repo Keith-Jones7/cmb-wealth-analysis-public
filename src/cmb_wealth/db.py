@@ -187,11 +187,33 @@ def insert_raw_response(
     )
 
 
+def parse_quota_amount(text: str) -> float | None:
+    text = (text or "").replace(",", "")
+    import re
+
+    number = r"([0-9]+(?:\.[0-9]+)?)\s*(亿|万)?"
+    if "剩余额度" in text:
+        match = re.search(r"剩余额度\s*[:：]?\s*" + number, text)
+    else:
+        match = re.fullmatch(r"\s*" + number + r"\s*(?:元|人民币|美元)?\s*", text)
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2) or ""
+    if unit == "亿":
+        value *= 100_000_000
+    elif unit == "万":
+        value *= 10_000
+    return value
+
+
 def public_status(detail: dict[str, Any], list_item: dict[str, Any]) -> tuple[int, str]:
     btn_tag = str(detail.get("btnTag") or "")
     sale_tag = str(detail.get("salTag") or "")
     sale_time = str(list_item.get("salTim") or "")
     quota_text = str(list_item.get("dxsTag") or "")
+    if list_item.get("sellOut") == "Y" or sale_time or parse_quota_amount(quota_text) == 0:
+        return 0, "not currently available on the public sales list"
     if btn_tag == "Y" and sale_tag == "A":
         reason = "detail btnTag=Y and salTag=A"
         if quota_text:
@@ -205,6 +227,25 @@ def public_status(detail: dict[str, Any], list_item: dict[str, Any]) -> tuple[in
             pieces.append(f"quota: {quota_text}")
         return 0, "; ".join(pieces)
     return 0, f"uncertain public state: btnTag={btn_tag or '-'}, salTag={sale_tag or '-'}"
+
+
+def refresh_list_status(conn: sqlite3.Connection, products: list[dict[str, Any]]) -> None:
+    """Apply the full listing, even if detail refresh is limited to a sample."""
+    listed = {(str(p["ripCod"]), str(p["saaCod"])): p for p in products}
+    updates = []
+    for row in conn.execute("SELECT product_code,saa_code,detail_button_tag,sale_tag FROM products"):
+        pc, sc, btn, sale = row
+        item = listed.get((pc, sc))
+        if item is None:
+            updates.append((0, "absent from the current public list", "", "", pc, sc))
+            continue
+        buyable, reason = public_status({"btnTag": btn, "salTag": sale}, item)
+        updates.append((buyable, reason, str(item.get("salTim") or ""),
+                        str(item.get("dxsTag") or ""), pc, sc))
+    conn.executemany(
+        "UPDATE products SET public_buyable_estimate=?,public_status_reason=?,"
+        "sale_time_text=?,remaining_quota_text=? WHERE product_code=? AND saa_code=?", updates
+    )
 
 
 def upsert_product(

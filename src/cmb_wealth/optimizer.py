@@ -5,6 +5,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
+from .db import parse_quota_amount
 from .pareto import analyze_pareto
 from .scoring import ScoredProduct, score_products
 
@@ -584,24 +585,6 @@ def normalize_quota_overrides(values: object) -> dict[str, float]:
             amount *= 10_000
         overrides[code] = amount
     return overrides
-
-
-def parse_quota_amount(text: str) -> float | None:
-    text = (text or "").replace(",", "")
-    if "剩余额度" not in text:
-        return None
-    import re
-
-    match = re.search(r"剩余额度\s*([0-9]+(?:\.[0-9]+)?)\s*(亿|万)?\s*(元|人民币)?", text)
-    if not match:
-        return None
-    value = float(match.group(1))
-    unit = match.group(2) or ""
-    if unit == "亿":
-        value *= 100_000_000
-    elif unit == "万":
-        value *= 10_000
-    return value
 
 
 def weighted_average(lines: list[Allocation], getter: Any) -> float:

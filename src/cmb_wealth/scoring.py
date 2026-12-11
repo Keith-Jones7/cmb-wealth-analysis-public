@@ -9,6 +9,8 @@ from pathlib import Path
 from statistics import stdev
 from typing import Any
 
+from .db import parse_quota_amount
+
 
 PERF_TYPES = ("A", "B", "C", "F", "J")
 
@@ -394,7 +396,7 @@ def status_notes(product: sqlite3.Row) -> str:
     quota = str(product["remaining_quota_text"] or "")
     if quota:
         notes.append(quota)
-    if "0.00" in quota or quota.endswith("0元") or quota.endswith("0美元"):
+    if parse_quota_amount(quota) == 0:
         notes.append("额度需复核")
     if product["sale_time_text"]:
         notes.append(f"开售: {product['sale_time_text']}")
@@ -495,7 +497,7 @@ def _load_products(
     risk_where = " OR ".join(["risk_level LIKE ?" for _ in risk_prefixes])
     params: list[Any] = [currency]
     params.extend([prefix + "%" for prefix in risk_prefixes])
-    return conn.execute(
+    rows = conn.execute(
         f"""
         SELECT *
         FROM products
@@ -503,10 +505,10 @@ def _load_products(
           AND currency = ?
           AND ({risk_where})
           AND COALESCE(sale_time_text, '') = ''
-          AND COALESCE(remaining_quota_text, '') NOT LIKE '%0.00%'
         """,
         params,
     ).fetchall()
+    return [row for row in rows if parse_quota_amount(row["remaining_quota_text"]) != 0]
 
 
 def _load_performance(conn: sqlite3.Connection) -> dict[tuple[str, str], dict[str, float]]:

@@ -18,6 +18,7 @@ from .db import (
     insert_raw_response,
     insert_recent_nav,
     upsert_extra,
+    refresh_list_status,
     upsert_product,
 )
 from .scoring import score_products, write_markdown_report, write_scores_csv
@@ -93,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "fetch":
-        run_fetch(args)
+        return run_fetch(args)
     elif args.cmd == "summary":
         run_summary(args)
     elif args.cmd == "export-candidates":
@@ -109,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def run_fetch(args: argparse.Namespace) -> None:
+def run_fetch(args: argparse.Namespace) -> int:
     conn = connect(args.db)
     init_db(conn)
     client = CmbClient(sleep_seconds=args.sleep)
@@ -126,8 +127,6 @@ def run_fetch(args: argparse.Namespace) -> None:
 
     try:
         products, list_responses = client.iter_all_products()
-        if args.limit:
-            products = products[: args.limit]
         fetched_at = now_iso()
         with snapshot_path.open("w", encoding="utf-8") as fh:
             for result in list_responses:
@@ -142,7 +141,10 @@ def run_fetch(args: argparse.Namespace) -> None:
                     result.response,
                 )
                 fh.write(json.dumps(result.response, ensure_ascii=False) + "\n")
+        refresh_list_status(conn, products)
         conn.commit()
+        if args.limit:
+            products = products[: args.limit]
 
         total = len(products)
         print(f"fetched product list: {total}")
@@ -195,6 +197,7 @@ def run_fetch(args: argparse.Namespace) -> None:
         print(json.dumps(database_summary(conn), ensure_ascii=False, indent=2))
         if errors:
             print(f"errors: {len(errors)}; first errors: {json.dumps(errors[:5], ensure_ascii=False)}")
+        return 1 if errors else 0
     except Exception as exc:
         conn.execute(
             "UPDATE runs SET ended_at = ?, status = ?, notes = ? WHERE id = ?",
@@ -227,11 +230,12 @@ def fetch_product(
     detail = detail_result.data
     upsert_product(conn, list_item, detail, fetched_at)
 
+    failed: list[str] = []
     if not skip_nav:
         nav_result = client.nav_chart(product_code, saa_code, "Z")
         record_raw(conn, run_id, fetched_at, product_code, saa_code, nav_result)
-        if nav_result.code == 200:
-            nav_data = nav_result.data or {}
+        if nav_result.code == 200 and isinstance(nav_result.data, dict) and isinstance(nav_result.data.get("nets"), list):
+            nav_data = nav_result.data
             insert_nav_points(
                 conn,
                 product_code,
@@ -240,17 +244,21 @@ def fetch_product(
                 nav_data.get("nets") or [],
                 fetched_at,
             )
+        else:
+            failed.append(f"NAV: {nav_result.code} {nav_result.message} (expected nets list)")
 
     if not skip_recent_table:
         recent_result = client.recent_nav_table(product_code, saa_code)
         record_raw(conn, run_id, fetched_at, product_code, saa_code, recent_result)
         if recent_result.code == 200 and isinstance(recent_result.data, list):
             insert_recent_nav(conn, product_code, saa_code, recent_result.data, fetched_at)
+        else:
+            failed.append(f"recent NAV: {recent_result.code} {recent_result.message} (expected row list)")
 
     if not skip_history_performance:
         perf_result = client.history_performance(product_code, saa_code)
         record_raw(conn, run_id, fetched_at, product_code, saa_code, perf_result)
-        if perf_result.code == 200 and isinstance(perf_result.data, dict):
+        if perf_result.code == 200 and isinstance(perf_result.data, dict) and isinstance(perf_result.data.get("list"), list):
             insert_history_performance(
                 conn,
                 product_code,
@@ -259,6 +267,8 @@ def fetch_product(
                 fetched_at,
             )
             upsert_extra(conn, product_code, saa_code, "history_performance_meta", perf_result.data, fetched_at)
+        else:
+            failed.append(f"performance: {perf_result.code} {perf_result.message} (expected list)")
 
     if not skip_extra:
         for kind, call in (
@@ -279,6 +289,9 @@ def fetch_product(
                     {"error": type(exc).__name__, "message": str(exc)},
                     fetched_at,
                 )
+
+    if failed:
+        raise CmbApiError("; ".join(failed))
 
 
 def record_raw(

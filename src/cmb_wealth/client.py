@@ -128,9 +128,16 @@ class CmbClient:
             responses.append(result)
             if result.code != 200:
                 raise CmbApiError(f"alllist returned {result.code}: {result.message}")
-            data = result.data or {}
-            batch = data.get("prdList") or []
+            data = result.data
+            if not isinstance(data, dict) or not isinstance(data.get("prdList"), list):
+                raise CmbApiError("alllist returned an invalid product list; sales snapshot was not refreshed")
+            batch = data["prdList"]
+            if not batch and data.get("yDalCod") == "Y":
+                raise CmbApiError("alllist returned an empty nonterminal page; sales snapshot was not refreshed")
+            previous_count = len(products)
             for item in batch:
+                if not isinstance(item, dict) or not item.get("ripCod") or not item.get("saaCod"):
+                    raise CmbApiError("alllist returned a product without its identity; sales snapshot was not refreshed")
                 key = (str(item.get("ripCod") or ""), str(item.get("saaCod") or ""))
                 if key not in seen:
                     seen.add(key)
@@ -138,11 +145,15 @@ class CmbClient:
 
             if data.get("yDalCod") != "Y" or not batch:
                 break
+            if len(products) == previous_count:
+                raise CmbApiError("alllist pagination repeated a page; sales snapshot was not refreshed")
             state["yDalCod"] = data.get("yDalCod") or ""
             state["yPagCnt"] = data.get("yPagCnt") or ""
             state["yRipCod"] = data.get("yRipCod") or ""
             state["ySaaCod"] = data.get("ySaaCod") or ""
             state["prdInfoYS"] = data.get("prdInfoYs") or []
+        if not products:
+            raise CmbApiError("alllist returned no products; sales snapshot was not refreshed")
         return products, responses
 
     def product_detail(self, product_code: str, saa_code: str) -> ApiResult:
