@@ -8,6 +8,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 BASE_URL = "https://mobile.cmbchina.com/IEntrustFinance"
 
@@ -78,7 +80,7 @@ class CmbClient:
         for attempt in range(1, attempts + 1):
             try:
                 req = urllib.request.Request(url, data=body, method=method, headers=headers)
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with DIRECT_OPENER.open(req, timeout=self.timeout) as resp:
                     raw = resp.read().decode("utf-8", "replace")
                 if self.sleep_seconds:
                     time.sleep(self.sleep_seconds)
