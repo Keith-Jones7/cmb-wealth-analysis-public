@@ -73,16 +73,19 @@ node "$KIT_ROOT/scripts/verify-webui.mjs" \
   --output "$PROJECT_ROOT/.webui-reports/local-products"
 
 AOC_ROOT="$HOME/Projects/agent-ops-console"
-if [ -x "$HOME/.local/bin/uv" ] && [ -d "$AOC_ROOT" ] && command -v jq >/dev/null 2>&1; then
+if [ -x "$HOME/.local/bin/uv" ] && [ -d "$AOC_ROOT" ]; then
   (
     cd "$AOC_ROOT"
-    "$HOME/.local/bin/uv" run --frozen --no-sync agent-ops-console collect --no-logs --pretty
-  ) | jq -e '
-    .registry_diagnostics as $d
-    | (($d.manifest_errors // []) | length) == 0
-      and (($d.manifest_warnings // []) | length) == 0
-      and (($d.duplicate_binds // []) | length) == 0
-  ' >/dev/null
+    "$HOME/.local/bin/uv" run --frozen --no-sync python -B - <<'PY'
+from agent_ops_console.registry import load_registry
+from agent_ops_console.registry_audit import registry_diagnostics
+
+diagnostics = registry_diagnostics(load_registry())
+for key in ("manifest_errors", "manifest_warnings", "duplicate_binds"):
+    if diagnostics[key]:
+        raise SystemExit(f"Agent Ops {key}: {diagnostics[key]}")
+PY
+  )
 fi
 
 printf 'live WebUI verification passed\n'
