@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .optimizer import (
     OptimizeRequest,
+    liquidity_pair,
     normalize_product_codes,
     normalize_quota_overrides,
     optimize_portfolio,
@@ -509,7 +511,9 @@ def validate_optimize_payload(payload: object) -> dict[str, Any]:
             raise ValueError(f"value is too long for {key}")
         if key in NUMERIC_FIELDS and str(value).strip():
             try:
-                float(str(value).replace(",", ""))
+                number = float(str(value).replace(",", ""))
+                if not math.isfinite(number):
+                    raise ValueError("non-finite limit")
             except ValueError as exc:
                 raise ValueError(f"{key} must be numeric") from exc
 
@@ -528,6 +532,9 @@ def request_from_mapping(values: Mapping[str, Any]) -> OptimizeRequest:
     pct = to_float(first(values, "max_product_pct"), 30)
     if pct > 1:
         pct = pct / 100
+    count = to_float(first(values, "max_products"), 6)
+    if not float(count).is_integer():
+        raise ValueError("最多产品数量必须为整数")
     return OptimizeRequest(
         total_amount=to_float(first(values, "total_amount")),
         liquidity_1d=to_float(first(values, "liquidity_1d")),
@@ -535,7 +542,7 @@ def request_from_mapping(values: Mapping[str, Any]) -> OptimizeRequest:
         liquidity_30d=to_float(first(values, "liquidity_30d")),
         liquidity_90d=to_float(first(values, "liquidity_90d")),
         liquidity_constraints=extract_liquidity_constraints(values),
-        max_products=int(to_float(first(values, "max_products"), 6)),
+        max_products=int(count),
         max_product_pct=pct,
         min_allocation=to_float(first(values, "min_allocation"), 1000),
         max_risk_level=str(first(values, "max_risk") or "R2"),
@@ -552,19 +559,11 @@ def extract_liquidity_constraints(values: Mapping[str, Any]) -> tuple[tuple[int,
     constraints: list[tuple[int, float]] = []
 
     def add(days_value: object, amount_value: object) -> None:
-        days_text = str(days_value or "").strip()
-        amount_text = str(amount_value or "").strip()
+        days_text = "" if days_value is None else str(days_value).strip()
+        amount_text = "" if amount_value is None else str(amount_value).strip()
         if not days_text and not amount_text:
             return
-        try:
-            days = int(float(days_text))
-            amount = float(amount_text.replace(",", ""))
-        except ValueError as exc:
-            raise ValueError("可用资金约束的天数和金额必须是数字") from exc
-        if days <= 0:
-            raise ValueError("可用资金约束的天数必须大于 0")
-        if amount < 0:
-            raise ValueError("可用资金约束的金额不能为负数")
+        days, amount = liquidity_pair(days_text, amount_text)
         if amount > 0:
             constraints.append((days, amount))
 
@@ -609,7 +608,7 @@ def first(form: Mapping[str, Any], key: str) -> str:
     value = form.get(key)
     if isinstance(value, list):
         return str(value[0] if value else "")
-    return str(value or "")
+    return "" if value is None else str(value)
 
 
 def to_float(value: object, default: float = 0.0) -> float:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from cmb_wealth import optimizer
 from cmb_wealth.optimizer import (
     Allocation,
@@ -234,3 +236,22 @@ def test_optimize_result_to_dict_schema_and_constraint_flags():
         "quota_amount",
         "pareto_frontier",
     }
+
+
+@pytest.mark.parametrize("fields", [
+    {"total_amount": float("nan")}, {"min_allocation": float("inf")},
+    {"liquidity_1d": -1}, {"liquidity_30d": float("nan")},
+    {"liquidity_constraints": ((1.5, 100),)},
+    {"liquidity_constraints": ((2, float("nan")),)},
+    {"max_risk_level": "invalid"}, {"max_drawdown_pct": float("nan")},
+    {"max_volatility_pct": float("inf")}, {"max_products": 2.5},
+])
+def test_unsafe_limits_never_reach_the_solver(fields):
+    request = OptimizeRequest(**{"total_amount": 1000, **fields})
+    with pytest.raises(ValueError):
+        request.validate()
+
+
+def test_unknown_risk_is_not_the_lowest_risk():
+    assert optimizer.risk_rank("R1") == 1
+    assert optimizer.risk_rank("R10") > optimizer.risk_rank("R5")

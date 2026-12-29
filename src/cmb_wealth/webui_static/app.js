@@ -233,7 +233,8 @@
     const payload = {};
     for (const [key, value] of data.entries()) {
       if (["allowed_buckets", "liquidity_days", "liquidity_amount"].includes(key)) continue;
-      payload[key] = value;
+      // Use fractions so 1% reaches the API as 0.01 and 100% reaches it as 1.
+      payload[key] = key === "max_product_pct" && value !== "" ? Number(value) / 100 : value;
     }
     payload.allowed_buckets = data.getAll("allowed_buckets");
     payload.liquidity_constraints = collectLiquidityConstraints(data);

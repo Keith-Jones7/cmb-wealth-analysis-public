@@ -475,3 +475,19 @@ def test_optimize_endpoint_rejects_body_over_the_fixed_limit(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_zero_numeric_limits_are_preserved():
+    request = request_from_mapping({"min_allocation": 0, "max_drawdown_pct": 0})
+    assert request.min_allocation == 0
+    assert request.max_drawdown_pct == 0
+
+
+@pytest.mark.parametrize("fields", [
+    {"max_products": "2.5"}, {"max_products": "inf"},
+    {"liquidity_constraints": [{"days": "1.5", "amount": 100}]},
+    {"liquidity_constraints": [{"days": 10, "amount": "nan"}]},
+])
+def test_invalid_limits_rejected_before_mapping(fields):
+    with pytest.raises(ValueError):
+        request_from_mapping(validate_optimize_payload(fields))

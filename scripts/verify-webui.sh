@@ -41,6 +41,7 @@ command -v node >/dev/null 2>&1 || {
 }
 node --check "$PROJECT_ROOT/src/cmb_wealth/webui_static/pui.js"
 node --check "$PROJECT_ROOT/src/cmb_wealth/webui_static/app.js"
+node "$PROJECT_ROOT/tests/test_form_percent.mjs"
 
 for asset in tokens.css primitives.css pui.js; do
   cmp \

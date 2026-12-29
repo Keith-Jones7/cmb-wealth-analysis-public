@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
@@ -8,6 +9,20 @@ from typing import Any
 from .db import parse_quota_amount
 from .pareto import analyze_pareto
 from .scoring import ScoredProduct, score_products
+
+
+def liquidity_pair(days: object, amount: object) -> tuple[int, float]:
+    """Parse one cumulative cash requirement without truncating days or dropping NaN."""
+    try:
+        horizon = float(str(days))
+        required = float(str(amount).replace(",", ""))
+    except ValueError as exc:
+        raise ValueError("可用资金约束的天数和金额必须是数字") from exc
+    if not horizon.is_integer() or horizon <= 0:
+        raise ValueError("可用资金约束的天数必须是正整数")
+    if not math.isfinite(required) or required < 0:
+        raise ValueError("可用资金约束的金额必须是非负有限数")
+    return int(horizon), required
 
 
 @dataclass
@@ -40,32 +55,24 @@ class OptimizeRequest:
             (90, self.liquidity_90d),
         )
         for raw_days, raw_required in legacy_constraints + tuple(self.liquidity_constraints):
-            days = int(raw_days)
-            required = max(0.0, float(raw_required))
-            if days <= 0 or required <= 0:
+            days, required = liquidity_pair(raw_days, raw_required)
+            if required == 0:
                 continue
             requirements[days] = max(requirements.get(days, 0.0), required)
         return dict(sorted(requirements.items()))
 
     def validate(self) -> None:
-        if self.total_amount <= 0:
-            raise ValueError("总金额必须大于 0")
-        if self.max_products <= 0:
-            raise ValueError("最多产品数量必须大于 0")
+        if not math.isfinite(self.total_amount) or self.total_amount <= 0:
+            raise ValueError("总金额必须大于 0 且有限")
+        if type(self.max_products) is not int or self.max_products <= 0:
+            raise ValueError("最多产品数量必须为正整数")
         if not 0 < self.max_product_pct <= 1:
             raise ValueError("单产品上限比例必须在 0-1 之间")
-        if self.min_allocation < 0:
-            raise ValueError("单产品最小投入不能为负数")
-        for raw_days, raw_required in self.liquidity_constraints:
-            try:
-                days = int(raw_days)
-                required = float(raw_required)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("可用资金约束必须使用数字天数和金额") from exc
-            if days <= 0:
-                raise ValueError("可用资金约束的天数必须大于 0")
-            if required < 0:
-                raise ValueError("可用资金约束的金额不能为负数")
+        if self.max_risk_level not in {"R1", "R2", "R3", "R4", "R5"}:
+            raise ValueError("风险上限必须是 R1 至 R5")
+        for limit in (self.min_allocation, self.max_drawdown_pct, self.max_volatility_pct):
+            if limit is not None and (not math.isfinite(limit) or limit < 0):
+                raise ValueError("最小投入、最大回撤和波动上限必须为非负有限数")
         if max(self.liquidity_requirements.values(), default=0.0) > self.total_amount:
             raise ValueError("任一现金流需求不能超过总金额")
 
@@ -529,18 +536,8 @@ def improve_allocations(
 
 
 def risk_rank(risk_level: str) -> int:
-    if risk_level.startswith("R1"):
-        return 1
-    if risk_level.startswith("R2"):
-        return 2
-    if risk_level.startswith("R3"):
-        return 3
-    if risk_level.startswith("R4"):
-        return 4
-    if risk_level.startswith("R5"):
-        return 5
-    if risk_level in {"R1", "R2", "R3", "R4", "R5"}:
-        return int(risk_level[-1])
+    if risk_level[:2] in {"R1", "R2", "R3", "R4", "R5"} and not risk_level[2:3].isdigit():
+        return int(risk_level[1])
     return 9
 
 
