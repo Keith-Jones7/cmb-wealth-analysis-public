@@ -131,7 +131,7 @@ def test_load_candidates_excludes_unparseable_or_too_small_quota_and_warns(monke
         scored_product("TINY", quota_text="剩余额度 500元", expected_return=5.0),
         scored_product("RISK", quota_text="剩余额度 1万 元", risk_level="R3", expected_return=6.0),
     ]
-    monkeypatch.setattr(optimizer, "score_products", lambda conn, currency="元", min_nav_points=60: products)
+    monkeypatch.setattr(optimizer, "score_products", lambda conn, **kwargs: products)
     conn = memory_conn_with_managers("GOOD", "MISS", "TINY", "RISK")
     warnings: list[str] = []
 
@@ -149,7 +149,7 @@ def test_load_candidates_excludes_unparseable_or_too_small_quota_and_warns(monke
 
 def test_load_candidates_quota_override_reenables_unparseable_quota(monkeypatch):
     products = [scored_product("MISS", quota_text="暂未披露额度", expected_return=4.0)]
-    monkeypatch.setattr(optimizer, "score_products", lambda conn, currency="元", min_nav_points=60: products)
+    monkeypatch.setattr(optimizer, "score_products", lambda conn, **kwargs: products)
     conn = memory_conn_with_managers("MISS")
     warnings: list[str] = []
 
@@ -255,3 +255,49 @@ def test_unsafe_limits_never_reach_the_solver(fields):
 def test_unknown_risk_is_not_the_lowest_risk():
     assert optimizer.risk_rank("R1") == 1
     assert optimizer.risk_rank("R10") > optimizer.risk_rank("R5")
+
+
+def test_explicit_risk_range_reaches_scoring(monkeypatch):
+    def scores(conn, *, risk_prefixes, **kwargs):
+        return [scored_product(risk, risk_level=risk) for risk in risk_prefixes]
+
+    monkeypatch.setattr(optimizer, "score_products", scores)
+    conn = memory_conn_with_managers("R1", "R2", "R3")
+    req = OptimizeRequest(total_amount=10000, use_pareto_frontier=False)
+    assert [c.risk_level for c in load_candidates(conn, req)] == ["R1", "R2"]
+    req.max_risk_level = "R3"
+    assert [c.risk_level for c in load_candidates(conn, req)] == ["R1", "R2", "R3"]
+    req.max_risk_level = "R1"
+    assert [c.risk_level for c in load_candidates(conn, req)] == ["R1"]
+
+
+def test_unaffordable_product_cannot_displace_a_feasible_one(monkeypatch):
+    high = scored_product("HIGH", quota_text="剩余额度20万元", expected_return=6, score=100)
+    high.raw = {"product": {"min_purchase": "10万元起购"}}
+    low = scored_product("LOW")
+    low.raw = {"product": {"min_purchase": "0.01元起购"}}
+    monkeypatch.setattr(optimizer, "score_products", lambda conn, **kwargs: [high, low])
+    conn = memory_conn_with_managers("HIGH", "LOW")
+    request = OptimizeRequest(total_amount=5000, max_product_pct=1)
+    [eligible] = load_candidates(conn, request)
+    assert eligible.product_code == "LOW"
+    assert eligible.min_purchase == 0.01
+    request.total_amount = 100000
+    assert load_candidates(conn, request)[0].min_purchase == 100000
+
+
+@pytest.mark.parametrize("solver", ["greedy", "mip"])
+def test_product_minimum_applies_to_small_liquidity_requirements(solver):
+    liquid = candidate("LIQUID", expected_return=1, quota_amount=10000, lock_days=1)
+    liquid.min_purchase = 3000
+    higher = candidate("HIGH", expected_return=5, quota_amount=10000, lock_days=30)
+    request = OptimizeRequest(total_amount=10000, max_product_pct=1, liquidity_1d=500)
+    if solver == "greedy":
+        lines = greedy_allocate([liquid, higher], request, [])
+    else:
+        solved = optimizer.or_tools_allocate([liquid, higher], request, [])
+        if solved is None:
+            pytest.skip("OR-Tools not installed")
+        lines, _ = solved
+    amounts = {line.candidate.product_code: line.amount for line in lines}
+    assert amounts == pytest.approx({"LIQUID": 3000, "HIGH": 7000})

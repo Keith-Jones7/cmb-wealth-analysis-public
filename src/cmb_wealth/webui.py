@@ -368,7 +368,7 @@ def load_products(db_path: str | Path) -> list[dict[str, Any]]:
             (row["product_code"], row["saa_code"]): row["manager"] or ""
             for row in conn.execute("SELECT product_code, saa_code, manager FROM products")
         }
-        items = score_products(conn, currency="元", min_nav_points=60)
+        items = score_products(conn, currency="元", risk_prefixes=("R1", "R2", "R3"), min_nav_points=60)
     rows: list[dict[str, Any]] = []
     for item in items:
         row = item.as_row()

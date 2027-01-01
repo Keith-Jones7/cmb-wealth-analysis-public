@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
@@ -98,6 +99,10 @@ class Candidate:
     redeem_way_rule: str
     pay_time_rule: str
     is_pareto_frontier: bool
+    min_purchase: float = 0.0
+
+    def minimum(self, request: OptimizeRequest) -> float:
+        return max(request.min_allocation, self.min_purchase)
 
 
 @dataclass
@@ -247,29 +252,21 @@ def load_candidates(
     request: OptimizeRequest,
     warnings: list[str] | None = None,
 ) -> list[Candidate]:
-    scored = score_products(conn, currency="元", min_nav_points=60)
+    risks = tuple(f"R{rank}" for rank in range(1, risk_rank(request.max_risk_level) + 1))
+    scored = score_products(conn, currency="元", risk_prefixes=risks, min_nav_points=60)
     excluded_codes = set(normalize_product_codes(request.excluded_product_codes))
     quota_overrides = normalize_quota_overrides(request.quota_overrides)
-    frontier_keys: set[tuple[str, str]] = set()
-    if request.use_pareto_frontier:
-        rows = [_numeric_score_row(item) for item in scored]
-        pareto = analyze_pareto(rows, group_key="bucket")
-        frontier_keys = {
-            (str(row["product_code"]), str(row["saa_code"]))
-            for row in pareto.frontier
-        }
-
     manager_map = {
         (row["product_code"], row["saa_code"]): row["manager"] or ""
         for row in conn.execute("SELECT product_code, saa_code, manager FROM products")
     }
     candidates: list[Candidate] = []
+    frontier_rows = []
     missing_quota_count = 0
+    unknown_minimum_count = 0
     for item in scored:
         key = (item.product_code, item.saa_code)
         if item.product_code.upper() in excluded_codes:
-            continue
-        if request.use_pareto_frontier and key not in frontier_keys:
             continue
         if risk_rank(item.risk_level) > risk_rank(request.max_risk_level):
             continue
@@ -289,8 +286,15 @@ def load_candidates(
             if quota_amount is None:
                 missing_quota_count += 1
                 quota_amount = 0.0
-        if quota_amount < request.min_allocation:
+        minimum_text = item.raw.get("product", {}).get("min_purchase")
+        min_purchase = parse_min_purchase(minimum_text)
+        if min_purchase is None and minimum_text:
+            unknown_minimum_count += 1
+        cap = min(quota_amount, request.total_amount * request.max_product_pct)
+        if cap <= 0 or cap < max(request.min_allocation, min_purchase or 0):
             continue
+        if request.use_pareto_frontier:
+            frontier_rows.append(_numeric_score_row(item))
         candidates.append(
             Candidate(
                 product_code=item.product_code,
@@ -311,9 +315,17 @@ def load_candidates(
                 buy_time_rule=item.buy_time_rule,
                 redeem_way_rule=item.redeem_way_rule,
                 pay_time_rule=item.pay_time_rule,
-                is_pareto_frontier=key in frontier_keys,
+                min_purchase=min_purchase or 0.0,
+                is_pareto_frontier=request.use_pareto_frontier,
             )
         )
+    # A product outside the budget must not dominate an affordable alternative.
+    if request.use_pareto_frontier:
+        frontier = analyze_pareto(frontier_rows, group_key="bucket").frontier
+        keys = {(row["product_code"], row["saa_code"]) for row in frontier}
+        candidates = [c for c in candidates if (c.product_code, c.saa_code) in keys]
+    if warnings is not None and unknown_minimum_count:
+        warnings.append(f"有 {unknown_minimum_count} 个产品的起购金额无法解析，请在 App 核对")
     if warnings is not None and missing_quota_count:
         warnings.append(
             f"有 {missing_quota_count} 个候选产品未获取到可解析的剩余额度，已按额度 0 处理并从求解中排除"
@@ -338,7 +350,7 @@ def or_tools_allocate(
         if candidate.quota_amount is not None:
             cap = min(cap, candidate.quota_amount)
         cap = min(cap, request.total_amount)
-        if cap + 1e-6 >= request.min_allocation:
+        if cap + 1e-6 >= candidate.minimum(request):
             eligible.append((candidate, cap))
     if not eligible:
         warnings.append("没有候选产品同时满足单产品上限、剩余额度和最小投入约束")
@@ -357,13 +369,13 @@ def or_tools_allocate(
     solver.SetTimeLimit(15_000)
     x_vars = []
     y_vars = []
-    for idx, (_, cap) in enumerate(eligible):
+    for idx, (candidate, cap) in enumerate(eligible):
         x_var = solver.NumVar(0.0, cap, f"x_{idx}")
         y_var = solver.BoolVar(f"y_{idx}")
         x_vars.append(x_var)
         y_vars.append(y_var)
         solver.Add(x_var <= cap * y_var)
-        solver.Add(x_var >= request.min_allocation * y_var)
+        solver.Add(x_var >= candidate.minimum(request) * y_var)
 
     unallocated = solver.NumVar(0.0, request.total_amount, "unallocated")
     solver.Add(solver.Sum(x_vars) + unallocated == request.total_amount)
@@ -429,7 +441,7 @@ def greedy_allocate(
         if candidate.quota_amount is not None:
             candidate_cap = min(candidate_cap, candidate.quota_amount)
         cap = max(0.0, min(candidate_cap - current, request.total_amount - allocated_total()))
-        if not existing and cap < request.min_allocation:
+        if not existing and cap < candidate.minimum(request):
             return 0.0
         return cap
 
@@ -439,8 +451,8 @@ def greedy_allocate(
             return 0.0
         amount = min(desired, cap)
         key = (candidate.product_code, candidate.saa_code)
-        if key not in selected and amount < request.min_allocation:
-            amount = min(cap, request.min_allocation)
+        if key not in selected:
+            amount = max(amount, candidate.minimum(request))
         if amount <= 0:
             return 0.0
         if key in selected:
@@ -523,7 +535,7 @@ def improve_allocations(
             if receiver_key not in {(line.candidate.product_code, line.candidate.saa_code) for line in trial}:
                 trial.append(Allocation(receiver, transfer))
             trial = [line for line in trial if line.amount > 1e-6]
-            if any(0 < line.amount < request.min_allocation for line in trial):
+            if any(0 < line.amount < line.candidate.minimum(request) for line in trial):
                 continue
             if len(trial) > request.max_products:
                 continue
@@ -533,6 +545,14 @@ def improve_allocations(
             for line in trial:
                 selected[(line.candidate.product_code, line.candidate.saa_code)] = line
             break
+
+
+def parse_min_purchase(text: str | None) -> float | None:
+    """Read the CNY purchase threshold (sbsUqt) separately from remaining quota."""
+    match = re.fullmatch(r"([0-9]+(?:[.][0-9]+)?)\s*([万亿]?)\s*元(?:起购|起)?", (text or "").replace(",", "").strip())
+    if not match:
+        return None
+    return float(match[1]) * {"": 1, "万": 10_000, "亿": 100_000_000}[match[2]]
 
 
 def risk_rank(risk_level: str) -> int:
@@ -546,8 +566,6 @@ def normalize_product_codes(values: object) -> tuple[str, ...]:
         return ()
     raw_items = values if isinstance(values, (list, tuple, set)) else [values]
     codes: list[str] = []
-    import re
-
     for item in raw_items:
         for token in re.split(r"[\s,，;；]+", str(item or "")):
             code = token.strip().upper()
@@ -567,8 +585,6 @@ def normalize_quota_overrides(values: object) -> dict[str, float]:
         raw_text = str(values or "")
 
     overrides: dict[str, float] = {}
-    import re
-
     pattern = re.compile(
         r"([A-Za-z0-9]+)\s*[:=：]\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(亿|万)?"
     )
